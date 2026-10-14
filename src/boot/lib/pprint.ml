@@ -308,6 +308,20 @@ let rec print_const fmt = function
       fprintf fmt "srai"
   | Csrai (Some v) ->
       fprintf fmt "srai(%d)" v
+  | Candi None ->
+      fprintf fmt "andi"
+  | Candi (Some v) ->
+      fprintf fmt "andi(%d)" v
+  | Cori None ->
+      fprintf fmt "ori"
+  | Cori (Some v) ->
+      fprintf fmt "ori(%d)" v
+  | Cxori None ->
+      fprintf fmt "xori"
+  | Cxori (Some v) ->
+      fprintf fmt "xori(%d)" v
+  | Cnoti ->
+      fprintf fmt "noti"
   | Carity ->
       fprintf fmt "arity"
   (* MCore intrinsics: Floating-point numbers *)

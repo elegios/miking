@@ -969,6 +969,22 @@ let srai_ = use MExprAst in
   lam a. lam b.
   appf2_ (uconst_ (CSrai ())) a b
 
+let andi_ = use MExprAst in
+  lam a. lam b.
+  appf2_ (uconst_ (CAndi ())) a b
+
+let ori_ = use MExprAst in
+  lam a. lam b.
+  appf2_ (uconst_ (COri ())) a b
+
+let xori_ = use MExprAst in
+  lam a. lam b.
+  appf2_ (uconst_ (CXori ())) a b
+
+let noti_ = use MExprAst in
+  lam a.
+  appf1_ (uconst_ (CNoti ())) a
+
 let get_ = use MExprAst in
   lam s. lam i.
   appf2_ (uconst_ (CGet ())) s i

@@ -504,6 +504,18 @@ lang ShiftIntEvalS = ConstEvalS + IntEvalS + ShiftIntAst
     (c, lam x. lam y. match (x, y) with (VInt x, VInt y) in VInt (srai x y))
 end
 
+lang BitwiseIntEvalS = ConstEvalS + IntEvalS + BitwiseIntAst
+  sem stageDeltaF cs +=
+  | c & CAndi _ -> VConst2
+    (c, lam x. lam y. match (x, y) with (VInt x, VInt y) in VInt (andi x y))
+  | c & COri _ -> VConst2
+    (c, lam x. lam y. match (x, y) with (VInt x, VInt y) in VInt (ori x y))
+  | c & CXori _ -> VConst2
+    (c, lam x. lam y. match (x, y) with (VInt x, VInt y) in VInt (xori x y))
+  | c & CNoti _ -> VConst1
+    (c, lam x. match x with VInt x in VInt (noti x))
+end
+
 lang BoolEvalS = ConstEvalS + BoolAst + UnknownTypeAst
   syn Val +=
   | VBool Bool
@@ -1329,7 +1341,7 @@ lang MExprEvalS =
   LetEvalS + RecLetsEvalS + TypeEvalS +
 
   -- Constants
-  UnsafeCoerceEvalS + IntEvalS + ArithIntEvalS + ShiftIntEvalS +  BoolEvalS +
+  UnsafeCoerceEvalS + IntEvalS + ArithIntEvalS + ShiftIntEvalS + BitwiseIntEvalS + BoolEvalS +
   CmpIntEvalS + CharEvalS + CmpCharEvalS + IntCharConversionEvalS +
   FloatEvalS + ArithFloatEvalS + CmpFloatEvalS +
   FloatIntConversionEvalS + SeqOpEvalS + StringConvEvalS + SysEvalS +

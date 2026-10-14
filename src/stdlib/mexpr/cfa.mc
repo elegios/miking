@@ -1089,6 +1089,14 @@ lang ShiftIntCFA = CFA + ConstCFA + ShiftIntAst
   | CSrai _ -> graph
 end
 
+lang BitwiseIntCFA = CFA + ConstCFA + BitwiseIntAst
+  sem generateConstraintsConst graph info ident +=
+  | CAndi _ -> graph
+  | COri _ -> graph
+  | CXori _ -> graph
+  | CNoti _ -> graph
+end
+
 lang FloatCFA = CFA + ConstCFA + FloatAst
   sem generateConstraintsConst graph info ident +=
   | CFloat _ -> graph
@@ -1688,7 +1696,8 @@ lang MExprCFA = CFA +
   MatchCFA + NeverCFA + ExtCFA +
 
   -- Constants
-  IntCFA + ArithIntCFA + ShiftIntCFA + FloatCFA + ArithFloatCFA +
+  IntCFA + ArithIntCFA + ShiftIntCFA + BitwiseIntCFA + FloatCFA +
+  ArithFloatCFA +
   FloatIntConversionCFA + BoolCFA + CmpIntCFA + CmpFloatCFA + CharCFA +
   CmpCharCFA + IntCharConversionCFA + FloatStringConversionCFA + SymbCFA +
   CmpSymbCFA + SeqOpCFA + FileOpCFA + IOCFA + RandomNumberGeneratorCFA +

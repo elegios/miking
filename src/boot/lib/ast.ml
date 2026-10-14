@@ -101,6 +101,10 @@ and const =
   | Cslli of int option
   | Csrli of int option
   | Csrai of int option
+  | Candi of int option
+  | Cori of int option
+  | Cxori of int option
+  | Cnoti
   | Carity
   (* MCore intrinsics: Floating-point numbers *)
   | CFloat of float
@@ -821,6 +825,10 @@ let const_has_side_effect = function
   | Cslli _
   | Csrli _
   | Csrai _
+  | Candi _
+  | Cori _
+  | Cxori _
+  | Cnoti
   | Carity ->
       false
   (* MCore intrinsics: Floating-point numbers *)

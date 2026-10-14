@@ -124,6 +124,9 @@ lang MExprJSCompile = JSProgAst + PatJSCompile + MExprAst + MExprPrettyPrint +
   | CSlli _ & t -> intrinsicStrGen "sll" args
   | CSrli _ & t -> intrinsicStrGen "srl" args
   | CSrai _ & t -> intrinsicStrGen "sra" args
+  | CAndi _ & t -> intrinsicStrGen "and" args
+  | COri _ & t -> intrinsicStrGen "or" args
+  | CXori _ & t -> intrinsicStrGen "xor" args
 
   | CRandIntU _ & t -> intrinsicGen t args
 
@@ -133,6 +136,7 @@ lang MExprJSCompile = JSProgAst + PatJSCompile + MExprAst + MExprPrettyPrint +
   | CFloorfi _ & t -> intrinsicStrGen "floor" args
   | CCeilfi _  & t -> intrinsicStrGen "ceil"  args
   | CRoundfi _ & t -> intrinsicStrGen "round" args
+  | CNoti _ & t -> intrinsicStrGen "not" args
 
   -- Convert operations
   | CInt2Char _ & t -> intrinsicGen t args

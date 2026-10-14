@@ -1539,6 +1539,26 @@ lang PEvalGraphShiftInt = PEvalGraphInt + ShiftIntAst
     else None ())
 end
 
+lang PEvalGraphBitwiseInt = PEvalGraphInt + BitwiseIntAst
+  sem mkDeltaF +=
+  | c & CAndi _ -> deltaF c (lam args.
+    match args with [VInt a, VInt b]
+    then Some (VInt (andi a b))
+    else None ())
+  | c & COri _ -> deltaF c (lam args.
+    match args with [VInt a, VInt b]
+    then Some (VInt (ori a b))
+    else None ())
+  | c & CXori _ -> deltaF c (lam args.
+    match args with [VInt a, VInt b]
+    then Some (VInt (xori a b))
+    else None ())
+  | c & CNoti _ -> deltaF c (lam args.
+    match args with [VInt a]
+    then Some (VInt (noti a))
+    else None ())
+end
+
 lang PEvalGraphArithFloat = PEvalGraphFloat + ArithFloatAst
   sem mkDeltaF +=
   | c & CAddf _ -> deltaF c (lam args.
@@ -1928,7 +1948,8 @@ lang PEvalGraphTest =
   PEvalGraphChar + PEvalGraphCharPat + PEvalGraphFloat + PEvalGraphBool +
   PEvalGraphBoolPat + PEvalGraphData + PEvalGraphDataPat +
   PEvalGraphRecord + PEvalGraphRecordPat + PEvalGraphSeq + PEvalGraphArith +
-  PEvalGraphIO + PEvalGraphSymb + PEvalGraphShiftInt + PEvalGraphArithFloat +
+  PEvalGraphIO + PEvalGraphSymb + PEvalGraphShiftInt + PEvalGraphBitwiseInt +
+  PEvalGraphArithFloat +
   PEvalGraphFloatIntConversion + PEvalGraphIntCharConversion +
   PEvalGraphFloatStringConversion + PEvalGraphCmpInt + PEvalGraphCmpFloat +
   PEvalGraphCmpChar + PEvalGraphCmpSymb + PEvalGraphSeqOp +

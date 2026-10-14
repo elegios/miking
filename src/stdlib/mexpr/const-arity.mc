@@ -31,6 +31,14 @@ lang ShiftIntArity = ConstArity + ShiftIntAst
   | CSrai _ -> 2
 end
 
+lang BitwiseIntArity = ConstArity + BitwiseIntAst
+  sem constArity +=
+  | CAndi _ -> 2
+  | COri _ -> 2
+  | CXori _ -> 2
+  | CNoti _ -> 1
+end
+
 lang FloatArity = ConstArity + FloatAst
   sem constArity +=
   | CFloat _ -> 0
@@ -242,7 +250,7 @@ lang BootParserArity = ConstArity + BootParserAst
 end
 
 lang MExprArity =
-  IntArity + ArithIntArity + ShiftIntArity + FloatArity + ArithFloatArity +
+  IntArity + ArithIntArity + ShiftIntArity + BitwiseIntArity + FloatArity + ArithFloatArity +
   FloatIntConversionArity + BoolArity + CmpIntArity + CmpFloatArity +
   CharArity + CmpCharArity + IntCharConversionArity +
   FloatStringConversionArity + SymbArity + CmpSymbArity + SeqOpArity +

@@ -890,6 +890,14 @@ lang ShiftIntAst = ConstAst + IntAst
   | CSrai {}
 end
 
+lang BitwiseIntAst = ConstAst + IntAst
+  syn Const +=
+  | CAndi {}
+  | COri {}
+  | CXori {}
+  | CNoti {}
+end
+
 lang FloatAst = ConstAst
   syn Const +=
   | CFloat {val : Float}
@@ -1716,7 +1724,7 @@ lang MExprAst =
   ExtDeclAst +
 
   -- Constants
-  IntAst + ArithIntAst + ShiftIntAst + FloatAst + ArithFloatAst + BoolAst +
+  IntAst + ArithIntAst + ShiftIntAst + BitwiseIntAst + FloatAst + ArithFloatAst + BoolAst +
   CmpIntAst + IntCharConversionAst + CmpFloatAst + CharAst + CmpCharAst +
   SymbAst + CmpSymbAst + SeqOpAst + FileOpAst + IOAst +
   RandomNumberGeneratorAst + SysAst + FloatIntConversionAst +

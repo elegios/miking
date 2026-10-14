@@ -1098,6 +1098,14 @@ lang ShiftIntKCFA = KCFA + ConstKCFA + ShiftIntAst
   | CSrai _ -> []
 end
 
+lang BitwiseIntKCFA = KCFA + ConstKCFA + BitwiseIntAst
+  sem generateConstraintsConst info ident +=
+  | CAndi _ -> []
+  | COri _ -> []
+  | CXori _ -> []
+  | CNoti _ -> []
+end
+
 lang FloatKCFA = KCFA + ConstKCFA + FloatAst
   sem generateConstraintsConst info ident +=
   | CFloat _ -> []
@@ -1739,7 +1747,8 @@ lang MExprKCFA = KCFA +
   MatchKCFA + NeverKCFA + ExtKCFA +
 
   -- Constants
-  IntKCFA + ArithIntKCFA + ShiftIntKCFA + FloatKCFA + ArithFloatKCFA +
+  IntKCFA + ArithIntKCFA + ShiftIntKCFA + BitwiseIntKCFA + FloatKCFA +
+  ArithFloatKCFA +
   FloatIntConversionKCFA + BoolKCFA + CmpIntKCFA + CmpFloatKCFA + CharKCFA +
   CmpCharKCFA + IntCharConversionKCFA + FloatStringConversionKCFA + SymbKCFA +
   CmpSymbKCFA + SeqOpKCFA + FileOpKCFA + IOKCFA + RandomNumberGeneratorKCFA +

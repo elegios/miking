@@ -54,4 +54,16 @@ utest negi 12 with slli (negi 6) 1 in
 utest 3 with srli 24 3 in             -- shift right logical
 utest negi 3 with srai (negi 24) 3 in -- shift right arithmetic
 
+-- Bitwise operators
+-- int -> int -> int
+utest 8 with andi 12 10 in            -- bitwise and
+utest 4 with andi (negi 4) 7 in
+utest 14 with ori 12 10 in            -- bitwise or
+utest negi 1 with ori (negi 4) 3 in
+utest 6 with xori 12 10 in            -- bitwise exclusive or
+utest negi 1 with xori 5 (negi 6) in
+-- int -> int
+utest negi 1 with noti 0 in           -- bitwise not
+utest 5 with noti (negi 6) in
+
 ()
