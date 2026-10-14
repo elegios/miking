@@ -22,6 +22,10 @@ let builtin = use MExprAst in
   , ("slli", CSlli ())
   , ("srli", CSrli ())
   , ("srai", CSrai ())
+  , ("andi", CAndi ())
+  , ("ori", COri ())
+  , ("xori", CXori ())
+  , ("noti", CNoti ())
   -- , ("arity", Carity ())   -- Arity is not yet implemented
   -- Floating-point numbers
   , ("addf", CAddf ())

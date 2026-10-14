@@ -781,6 +781,14 @@ lang ShiftIntPrettyPrint = ShiftIntAst + ConstPrettyPrint
   | CSrai _ -> "srai"
 end
 
+lang BitwiseIntPrettyPrint = BitwiseIntAst + ConstPrettyPrint
+  sem getConstStringCode (indent : Int) +=
+  | CAndi _ -> "andi"
+  | COri _ -> "ori"
+  | CXori _ -> "xori"
+  | CNoti _ -> "noti"
+end
+
 lang FloatPrettyPrint = FloatAst + ConstPrettyPrint
   sem getConstStringCode (indent : Int) +=
   | CFloat t ->
@@ -1464,6 +1472,7 @@ lang MExprPrettyPrint =
 
   -- Constants
   IntPrettyPrint + ArithIntPrettyPrint + ShiftIntPrettyPrint +
+  BitwiseIntPrettyPrint +
   FloatPrettyPrint + ArithFloatPrettyPrint + FloatIntConversionPrettyPrint +
   BoolPrettyPrint + CmpIntPrettyPrint + CmpFloatPrettyPrint + CharPrettyPrint +
   CmpCharPrettyPrint + IntCharConversionPrettyPrint +

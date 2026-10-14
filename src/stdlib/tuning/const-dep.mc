@@ -34,6 +34,14 @@ lang ShiftIntDep = ConstDep + ShiftIntAst
   | CSrai _ -> [_constDepData]
 end
 
+lang BitwiseIntDep = ConstDep + BitwiseIntAst
+  sem constDep +=
+  | CAndi _ -> [_constDepData, _constDepData]
+  | COri _ -> [_constDepData, _constDepData]
+  | CXori _ -> [_constDepData, _constDepData]
+  | CNoti _ -> [_constDepData]
+end
+
 lang FloatDep = ConstDep + FloatAst
   sem constDep +=
   | CFloat _ -> []
@@ -252,7 +260,8 @@ lang BootParserDep = ConstDep + BootParserAst
 end
 
 lang MExprConstDep =
-  IntDep + ArithIntDep + ShiftIntDep + FloatDep + ArithFloatDep +
+  IntDep + ArithIntDep + ShiftIntDep + BitwiseIntDep + FloatDep +
+  ArithFloatDep +
   FloatIntConversionDep + BoolDep + CmpIntDep + CmpFloatDep +
   CharDep + CmpCharDep + IntCharConversionDep +
   FloatStringConversionDep + SymbDep + CmpSymbDep + SeqOpDep +

@@ -347,7 +347,8 @@ lang OCamlAst =
   OCamlLam + PlaceholderAst +
 
   -- Constants
-  ArithIntAst + ShiftIntAst + ArithFloatAst + BoolAst + FloatIntConversionAst +
+  ArithIntAst + ShiftIntAst + BitwiseIntAst + ArithFloatAst + BoolAst +
+  FloatIntConversionAst +
   IntCharConversionAst + OCamlString + RefOpAst +
 
   -- Patterns

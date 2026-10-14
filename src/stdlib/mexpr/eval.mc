@@ -444,6 +444,18 @@ lang ShiftIntEval = ShiftIntAst + ConstEvalNoDefault + ShiftIntArity
     TmConst {t with val = CInt {val = srai n1.val n2.val}}
 end
 
+lang BitwiseIntEval = BitwiseIntAst + ConstEvalNoDefault + BitwiseIntArity
+  sem delta info +=
+  | (CAndi _, [TmConst {val = CInt n1}, TmConst (t & {val = CInt n2})]) ->
+    TmConst {t with val = CInt {val = andi n1.val n2.val}}
+  | (COri _, [TmConst {val = CInt n1}, TmConst (t & {val = CInt n2})]) ->
+    TmConst {t with val = CInt {val = ori n1.val n2.val}}
+  | (CXori _, [TmConst {val = CInt n1}, TmConst (t & {val = CInt n2})]) ->
+    TmConst {t with val = CInt {val = xori n1.val n2.val}}
+  | (CNoti _, [TmConst (t & {val = CInt n})]) ->
+    TmConst {t with val = CInt {val = noti n.val}}
+end
+
 lang ArithFloatEval = ArithFloatAst + ConstEvalNoDefault + ArithFloatArity
   sem delta info +=
   | (CAddf _, [TmConst {val = CFloat f1}, TmConst (t & {val = CFloat f2})]) ->
@@ -1338,7 +1350,7 @@ lang MExprEval =
 
   -- Constants
   IntArity + FloatArity + BoolArity + CharArity + SymbArity + BootParserArity +
-  ArithIntEval + ShiftIntEval + ArithFloatEval + CmpIntEval + CmpFloatEval +
+  ArithIntEval + ShiftIntEval + BitwiseIntEval + ArithFloatEval + CmpIntEval + CmpFloatEval +
   SymbEval + CmpSymbEval + SeqOpEval + FileOpEval + IOEval + SysEval +
   RandomNumberGeneratorEval + FloatIntConversionEval + CmpCharEval +
   IntCharConversionEval + FloatStringConversionEval + TimeEval + RefOpEval +

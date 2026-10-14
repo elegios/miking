@@ -969,6 +969,20 @@ let arity = function
       2
   | Csrai (Some _) ->
       1
+  | Candi None ->
+      2
+  | Candi (Some _) ->
+      1
+  | Cori None ->
+      2
+  | Cori (Some _) ->
+      1
+  | Cxori None ->
+      2
+  | Cxori (Some _) ->
+      1
+  | Cnoti ->
+      1
   | Carity ->
       1
   (* MCore intrinsics: Floating-point numbers *)
@@ -1816,6 +1830,28 @@ and delta (apply : info -> tm -> tm -> tm) fi c v =
   | Csrai (Some v1), TmConst (fi, CInt v2) ->
       TmConst (fi, CInt (v1 asr v2))
   | Csrai None, _ | Csrai (Some _), _ ->
+      fail_constapp fi
+  | Candi None, TmConst (fi, CInt v) ->
+      TmConst (fi, Candi (Some v))
+  | Candi (Some v1), TmConst (fi, CInt v2) ->
+      TmConst (fi, CInt (v1 land v2))
+  | Candi None, _ | Candi (Some _), _ ->
+      fail_constapp fi
+  | Cori None, TmConst (fi, CInt v) ->
+      TmConst (fi, Cori (Some v))
+  | Cori (Some v1), TmConst (fi, CInt v2) ->
+      TmConst (fi, CInt (v1 lor v2))
+  | Cori None, _ | Cori (Some _), _ ->
+      fail_constapp fi
+  | Cxori None, TmConst (fi, CInt v) ->
+      TmConst (fi, Cxori (Some v))
+  | Cxori (Some v1), TmConst (fi, CInt v2) ->
+      TmConst (fi, CInt (v1 lxor v2))
+  | Cxori None, _ | Cxori (Some _), _ ->
+      fail_constapp fi
+  | Cnoti, TmConst (fi, CInt v) ->
+      TmConst (fi, CInt (lnot v))
+  | Cnoti, _ ->
       fail_constapp fi
   | Carity, TmConst (fi, c) ->
       TmConst (fi, CInt (arity c))

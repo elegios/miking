@@ -709,6 +709,12 @@ utest cmpConst (CSrli {}) (CSrli {}) with 0 in
 utest cmpConst (CSrai {}) (CSrai {}) with 0 in
 utest cmpConst (CSrli {}) (CSlli {}) with 0 using neqi in
 
+utest cmpConst (CAndi {}) (CAndi {}) with 0 in
+utest cmpConst (COri {}) (COri {}) with 0 in
+utest cmpConst (CXori {}) (CXori {}) with 0 in
+utest cmpConst (CNoti {}) (CNoti {}) with 0 in
+utest cmpConst (CAndi {}) (COri {}) with 0 using neqi in
+
 utest cmpConst (CFloat {val = 0.0}) (CFloat {val = 0.0}) with 0 in
 utest cmpConst (CFloat {val = 2.718}) (CFloat {val = 3.14}) with 0
 using neqi in

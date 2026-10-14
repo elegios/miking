@@ -73,6 +73,7 @@ lang ConstSideEffect = ConstSideEffectBase + MExprAst
   | CInt _ | CFloat _ | CBool _ | CChar _ -> false
   | CAddi _ | CSubi _ | CMuli _ | CDivi _ | CNegi _ | CModi _ -> false
   | CSlli _ | CSrli _ | CSrai _ -> false
+  | CAndi _ | COri _ | CXori _ | CNoti _ -> false
   | CAddf _ | CSubf _ | CMulf _ | CDivf _ | CNegf _ -> false
   | CFloorfi _ | CCeilfi _ | CRoundfi _ | CInt2float _ -> false
   | CEqi _ | CNeqi _ | CLti _ | CGti _ | CLeqi _ | CGeqi _ -> false

@@ -75,6 +75,14 @@ lang ShiftIntTypeAst = TyConst + ShiftIntAst
   | CSrai _ -> tyarrows_ [tyint_, tyint_, tyint_]
 end
 
+lang BitwiseIntTypeAst = TyConst + BitwiseIntAst
+  sem tyConstBase d +=
+  | CAndi _ -> tyarrows_ [tyint_, tyint_, tyint_]
+  | COri _ -> tyarrows_ [tyint_, tyint_, tyint_]
+  | CXori _ -> tyarrows_ [tyint_, tyint_, tyint_]
+  | CNoti _ -> tyarrow_ tyint_ tyint_
+end
+
 lang ArithFloatTypeAst = TyConst + ArithFloatAst
   sem tyConstBase d +=
   | CAddf _ -> tyarrows_ [tyfloat_, tyfloat_, tyfloat_]
@@ -312,7 +320,7 @@ lang BootParserTypeAst = TyConst + BootParserAst
 end
 
 lang MExprConstType =
-  LiteralTypeAst + ArithIntTypeAst + ShiftIntTypeAst + ArithFloatTypeAst +
+  LiteralTypeAst + ArithIntTypeAst + ShiftIntTypeAst + BitwiseIntTypeAst + ArithFloatTypeAst +
   CmpIntTypeAst + IntCharConversionTypeAst + CmpFloatTypeAst + CmpCharTypeAst +
   SymbTypeAst + CmpSymbTypeAst + SeqOpTypeAst + FileOpTypeAst + IOTypeAst +
   RandomNumberGeneratorTypeAst + SysTypeAst + FloatIntConversionTypeAst +
