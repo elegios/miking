@@ -25,6 +25,12 @@ let tyEqR : all a1. all a2. all b1. all b2. TyEq (a1, a2) (b1, b2) -> TyEq a2 b2
 
 let coerce : all a. all b. TyEq a b -> a -> b = lam. unsafeCoerce
 
+type WithTyEq a b x
+
+let tyEqPack : all a. all b. all x. TyEq a b -> x -> WithTyEq a b x = lam. lam x. unsafeCoerce x
+let tyEqUnpackEq : all a. all b. all x. WithTyEq a b x -> TyEq a b = lam. unsafeCoerce ()
+let tyEqUnpackVal : all a. all b. all x. WithTyEq a b x -> x = unsafeCoerce
+
 mexpr
 
 utest coerce tyEq 1 with 1 in
