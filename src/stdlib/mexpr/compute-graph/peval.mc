@@ -53,9 +53,15 @@
 -- again again `gensym` has a side-effect, so we won't ever actually
 -- produce `VSymb`, so it might not matter.
 
+-- TODO(vipa, 2026-10-12): When processing a residual `match`, we
+-- could locally replace the scrutinee variable with a `PEGVal`
+-- constructed from the known constructor and bound
+-- subfields. Previous experience suggests that code of that shape
+-- appears semi-frequently.
+
 include "int.mc"
 include "seq.mc"
-include "info.mc"
+include "../info.mc"
 include "basic-types.mc"
 include "bool.mc"
 include "map.mc"
@@ -102,7 +108,44 @@ lang PEvalGraph = Ast + NamedPat + VarAst + RecLetsDeclAst + MExprCmp + PrettyPr
   sem sfold_PEGVal_PEGVal f acc =
   | v -> (smapAccumL_PEGVal_PEGVal (lam acc. lam v. (f acc v, v)) acc v).0
 
+  -- Adds `ref` if it is lower than `first`
+  sem pegVRefReference : VRef -> Set VRef -> VRef -> Set VRef
+  sem pegVRefReference first acc = | ref ->
+    if lti ref first then setInsert ref acc else acc
+
+  -- Adds all `VRef`s lower than `first` that appear in a value
+  sem pegValReferences : VRef -> Set VRef -> PEGVal -> Set VRef
+  sem pegValReferences first acc =
+  | VRef x -> pegVRefReference first acc x.ref
+  | v -> sfold_PEGVal_PEGVal (pegValReferences first) acc v
+
+  -- This transforms a `PEGVal` into an `Expr` that constructs an
+  -- equivalent value, retaining sharing via previously produced `let`
+  -- bindings. Not implemented for function-like types; we expect
+  -- those to disappear according to the assumptions listed at the
+  -- beginning of the file.
+  sem pegReadback : (VRef -> Name) -> PEGVal -> Expr
+  sem pegReadback env = | VRef x -> withType x.ty (nvar_ (env x.ref))
+
   syn PEGInstr =
+
+  -- Returns a set of references used in this instruction and defined
+  -- before `first`.
+  sem pegInstrReferences : VRef -> PEGInstr -> Set VRef
+
+  sem pegInstrsReferences : VRef -> Set VRef -> [PEGInstr] -> Set VRef
+  sem pegInstrsReferences first acc = | instrs ->
+    foldl (lam acc. lam instr. setUnion acc (pegInstrReferences first instr))
+      acc instrs
+
+  -- The number of `VRef`s an instruction defines
+  sem pegInstrRetCount : PEGInstr -> Int
+
+  -- The types of the `VRef`s an instruction defines. `IEvent` (in
+  -- `./compile.mc`) has no case: its instruction stores only the
+  -- event, and what type the `VRef` it defines should have depends on
+  -- how events are represented at runtime, which isn't settled yet.
+  sem pegInstrRetTypes : PEGInstr -> [Type]
 
   type PEGBlock =
     { name : Name
@@ -312,14 +355,15 @@ lang PEvalGraph = Ast + NamedPat + VarAst + RecLetsDeclAst + MExprCmp + PrettyPr
 
   -- `firstVRef` is the first `VRef` this instruction defines, which
   -- only a nested instruction list needs
-  sem pegInstrToString : VRef -> PEGInstr -> (Int, String)
+  sem pegInstrToString : VRef -> PEGInstr -> String
 
   -- `firstVRef` is the first `VRef` these instructions define, i.e. 0
   -- at the top level and the number of parameters inside a block
   sem pegInstrsToString : String -> VRef -> [PEGInstr] -> String
   sem pegInstrsToString indent firstVRef = | instrs ->
     let f = lam nextVRef. lam instr.
-      match pegInstrToString nextVRef instr with (count, str) in
+      let count = pegInstrRetCount instr in
+      let str = pegInstrToString nextVRef instr in
       let refs = create count (lam i. vrefToString (addi nextVRef i)) in
       ( addi nextVRef count
       , join [indent, "[", strJoin ", " refs, "] ", str, "\n"]
@@ -364,10 +408,12 @@ lang PEvalGraphConst = PEvalGraph + ConstAst + Cmp + ConstPrettyPrint + TyConst
   | IConstCall
     { const : Const
     , args : [PEGVal]
+    , ty : Type
     }
   | IConstFCall
     { const : Const
     , args : [Either PEGFunArg PEGVal]
+    , ty : Type
     }
 
   syn PEGVal +=
@@ -386,7 +432,7 @@ lang PEvalGraphConst = PEvalGraph + ConstAst + Cmp + ConstPrettyPrint + TyConst
   sem applyF env st ty += | (VConst x, args) ->
     match x.f args with Some v
     then (st, v)
-    else pegEmit ty st (IConstCall {const = x.const, args = args})
+    else pegEmit ty st (IConstCall {const = x.const, args = args, ty = ty})
 
   sem applyF env st ty += | (VConstF f, args) -> f env st ty args
 
@@ -423,14 +469,37 @@ lang PEvalGraphConst = PEvalGraph + ConstAst + Cmp + ConstPrettyPrint + TyConst
   sem pegGenPairs += | (VConst a, VConst b) -> eqi (cmpConst a.const b.const) 0
   sem pegGenPairs += | (VConstF _, VConstF _) -> true
 
+  -- The parameters are the first `VRef`s of the scope of a
+  -- `PEGFunArg`, everything before them is defined outside it
+  sem pegFunArgReferences : VRef -> Set VRef -> PEGFunArg -> Set VRef
+  sem pegFunArgReferences first acc = | fArg ->
+    let acc = pegInstrsReferences first acc [fArg.instr] in
+    pegValReferences first acc fArg.ret
+
+  sem pegEitherFunArgReferences : VRef -> Set VRef -> Either PEGFunArg PEGVal -> Set VRef
+  sem pegEitherFunArgReferences first acc =
+  | Left fArg -> pegFunArgReferences first acc fArg
+  | Right v -> pegValReferences first acc v
+
+  sem pegInstrReferences first +=
+  | IConstCall x -> foldl (pegValReferences first) (setEmpty subi) x.args
+  | IConstFCall x ->
+    foldl (pegEitherFunArgReferences first) (setEmpty subi) x.args
+
+  sem pegInstrRetCount +=
+  | IConstCall _ -> 1
+  | IConstFCall _ -> 1
+
+  sem pegInstrRetTypes +=
+  | IConstCall x -> [x.ty]
+  | IConstFCall x -> [x.ty]
+
   sem pegInstrToString firstVRef += | IConstCall x ->
-    ( 1
-    , join
+    join
       [ getConstStringCode 0 x.const
       , " "
       , strJoin " " (map pegValToString x.args)
       ]
-    )
 
   -- The function arguments are printed after the value ones, rather
   -- than in their original position, since each spans several lines
@@ -442,15 +511,13 @@ lang PEvalGraphConst = PEvalGraph + ConstAst + Cmp + ConstPrettyPrint + TyConst
           (addi firstVRef (length fArg.params)) [fArg.instr]
         , "        out ", pegValToString fArg.ret
         ] in
-    ( 1
-    , join
+    join
       [ getConstStringCode 0 x.const
       , join
         (map (eitherEither (lam. "") (lam v. cons ' ' (pegValToString v)))
           x.args)
       , join (map (eitherEither fToString (lam. "")) x.args)
       ]
-    )
 
   -- The identity function, except that it always residualizes, which
   -- lets a test produce a residual value of any type.
@@ -477,7 +544,7 @@ lang PEvalGraphLam = PEvalGraph + LamAst + PEvalGraphConst
     , args : [VRef]
     -- `VRef`s here index into the return values of the called block,
     -- _not_ the current block
-    , return : Either (Lazy PEGVal) [Type]
+    , return : Either (Type, Lazy PEGVal) [Type]
     }
 
   sem mkLam : Expr -> Option (Int, PEGEnv -> PEGState -> Map Name Type -> [PEGVal] -> (PEGState, PEGVal))
@@ -514,7 +581,7 @@ lang PEvalGraphLam = PEvalGraph + LamAst + PEvalGraphConst
     let residualize = lam st. lam vs.
       match vs with [_, fill] in
       match fill with VRef _ then (st, fill) else
-      let instr = IConstCall {const = CResidualIdentity (), args = [fill]} in
+      let instr = IConstCall {const = CResidualIdentity (), args = [fill], ty = pegValTy fill} in
       pegEmit (pegValTy fill) st instr in
     let generalize = lam prev.
       mapAccumL
@@ -584,12 +651,28 @@ lang PEvalGraphLam = PEvalGraph + LamAst + PEvalGraphConst
           let instr = IBlockCall
             { block = blockName
             , args = map (lam x. x.0) args
-            , return = Left (lazy mkRet)
+            , return = Left (ty, lazy mkRet)
             } in
           pegEmit ty st instr
         else
           match forceBlock st key with (st, block) in
           _blockCall st block (map (lam x. x.0) args)
+
+  -- `return` is in the scope of the called block
+  sem pegInstrReferences first += | IBlockCall x ->
+    foldl (pegVRefReference first) (setEmpty subi) x.args
+
+  sem pegInstrRetCount += | IBlockCall x ->
+    switch x.return
+    case Left _ then 1
+    case Right tys then length tys
+    end
+
+  sem pegInstrRetTypes += | IBlockCall x ->
+    switch x.return
+    case Left (ty, _) then [ty]
+    case Right tys then tys
+    end
 
   sem pegInstrToString firstVRef += | IBlockCall x ->
     let call = join
@@ -597,10 +680,10 @@ lang PEvalGraphLam = PEvalGraph + LamAst + PEvalGraphConst
       , "(", strJoin ", " (map vrefToString x.args), ")"
       ] in
     switch x.return
-    case Left val then
-      (1, join [call, ", returning ", pegValToString (lazyForce val)])
+    case Left (_, val) then
+      join [call, ", returning ", pegValToString (lazyForce val)]
     case Right tys then
-      (length tys, join [call, " : ", strJoin ", " (map type2str tys)])
+      join [call, " : ", strJoin ", " (map type2str tys)]
     end
 
   sem smapAccumL_PEGVal_PEGVal f acc += | VLam x ->
@@ -749,6 +832,7 @@ lang PEvalGraphOpaque =
   | IOpaque
     { bindings : Map Name (Either PEGFunArg PEGVal)
     , body : Expr
+    , ty : Type
     }
 
   -- The type and instantiation of the first occurrence of each of
@@ -810,7 +894,17 @@ lang PEvalGraphOpaque =
           (st, Left fArg)
         else (st, Right v) in
       match mapMapAccum prepBinding st free with (st, bindings) in
-      pegEmit (pegSubstTy env ty) st (IOpaque {bindings = bindings, body = body})
+      let ty = pegSubstTy env ty in
+      pegEmit ty st (IOpaque {bindings = bindings, body = body, ty = ty})
+
+  sem pegInstrReferences first += | IOpaque x ->
+    mapFoldWithKey
+      (lam acc. lam. pegEitherFunArgReferences first acc)
+      (setEmpty subi) x.bindings
+
+  sem pegInstrRetCount += | IOpaque _ -> 1
+
+  sem pegInstrRetTypes += | IOpaque x -> [x.ty]
 
   sem pegInstrToString firstVRef += | IOpaque x ->
     let bindingToString = lam b.
@@ -825,13 +919,11 @@ lang PEvalGraphOpaque =
           , "        out ", pegValToString fArg.ret
           ]
       end in
-    ( 1
-    , join
+    join
       [ "opaque"
       , join (map bindingToString (mapBindings x.bindings))
       , "\n      in ", (pprintCode 9 pprintEnvEmpty x.body).1
       ]
-    )
 end
 
 lang PEvalGraphExt = PEvalGraph + ExtDeclAst + FunArity
@@ -839,13 +931,14 @@ lang PEvalGraphExt = PEvalGraph + ExtDeclAst + FunArity
   | IExtCall
     { ident : Name
     , args : [PEGVal]
+    , ty : Type
     }
 
   syn PEGVal += | VExtF {ident : Name, argCount : Int, info : Info}
 
   sem applyF env st ty += | (VExtF x, args) ->
     if eqi x.argCount (length args)
-    then pegEmit ty st (IExtCall {ident = x.ident, args = args})
+    then pegEmit ty st (IExtCall {ident = x.ident, args = args, ty = ty})
     else errorSingle [x.info] (join ["Wrong number of arguments to external, got ", int2string (length args), ", expected ", int2string x.argCount])
 
   sem pegValTy += | VExtF _ -> tyunknown_
@@ -859,7 +952,8 @@ lang PEvalGraphExt = PEvalGraph + ExtDeclAst + FunArity
         (st, {env with values = Cons ((s, val), env.values)})
     else
       lam env. lam st.
-        match pegEmit (pegSubstTy env x.tyIdent) st (IExtCall {ident = x.ident, args = []})
+        let ty = pegSubstTy env x.tyIdent in
+        match pegEmit ty st (IExtCall {ident = x.ident, args = [], ty = ty})
         with (st, val) in
         (st, {env with values = Cons ((s, val), env.values)})
 
@@ -867,10 +961,15 @@ lang PEvalGraphExt = PEvalGraph + ExtDeclAst + FunArity
 
   sem pegGenPairs += | (VExtF a, VExtF b) -> nameEq a.ident b.ident
 
+  sem pegInstrReferences first += | IExtCall x ->
+    foldl (pegValReferences first) (setEmpty subi) x.args
+
+  sem pegInstrRetCount += | IExtCall _ -> 1
+
+  sem pegInstrRetTypes += | IExtCall x -> [x.ty]
+
   sem pegInstrToString firstVRef += | IExtCall x ->
-    ( 1
-    , join [nameGetStr x.ident, " ", strJoin " " (map pegValToString x.args)]
-    )
+    join [nameGetStr x.ident, " ", strJoin " " (map pegValToString x.args)]
 end
 
 lang PEvalGraphMatch = PEvalGraph + MatchAst + VarAst + NamedPat
@@ -962,6 +1061,21 @@ lang PEvalGraphMatch = PEvalGraph + MatchAst + VarAst + NamedPat
         then res
         else error "Inexhaustive match"
 
+  sem pegInstrRetCount += | IMatch x ->
+    match x.arms with [(_, _, vals)] ++ _ then length vals else 0
+
+  -- Each value an arm passes out is a `VRef` that `homogenizeArms`
+  -- created with the type of the first arm's value
+  sem pegInstrRetTypes += | IMatch x ->
+    match x.arms with [(_, _, vals)] ++ _ then map pegValTy vals else []
+
+  sem pegInstrReferences first += | IMatch x ->
+    let armReferences = lam acc. lam arm.
+      match arm with (_, instrs, vals) in
+      let acc = pegInstrsReferences first acc instrs in
+      foldl (pegValReferences first) acc vals in
+    foldl armReferences (pegVRefReference first (setEmpty subi) x.target) x.arms
+
   sem pegInstrToString firstVRef += | IMatch x ->
     let armToString = lam arm.
       match arm with (pat, instrs, vals) in
@@ -971,12 +1085,10 @@ lang PEvalGraphMatch = PEvalGraph + MatchAst + VarAst + NamedPat
         , pegInstrsToString "        " armVRef instrs
         , "        out ", pegValsToString vals
         ] in
-    ( foldl (lam acc. lam arm. maxi acc (length arm.2)) 0 x.arms
-    , join
+    join
       [ "match ", vrefToString x.target
       , strJoin "" (map armToString x.arms)
       ]
-    )
 end
 
 lang PEvalGraphInt = PEvalGraphConst + IntAst
@@ -989,6 +1101,8 @@ lang PEvalGraphInt = PEvalGraphConst + IntAst
   sem pegGenPairs += | (VInt _, VInt _) -> true
 
   sem pegValTy += | VInt _ -> tyint_
+
+  sem pegReadback env += | VInt i -> const_ tyint_ (CInt {val = i})
 
   sem homogenizeValues replace st += | allVs & [VInt i] ++ vs ->
     if forAll (lam v. match v with VInt i2 then eqi i i2 else false) vs
@@ -1063,6 +1177,8 @@ lang PEvalGraphChar = PEvalGraphConst + CharAst + CharCmp
 
   sem pegValTy += | VChar _ -> tychar_
 
+  sem pegReadback env += | VChar c -> const_ tychar_ (CChar {val = c})
+
   sem homogenizeValues replace st += | allVs & [VChar c] ++ vs ->
     if forAll (lam v. match v with VChar c2 then eqc c c2 else false) vs
     then (st, VChar c)
@@ -1108,6 +1224,8 @@ lang PEvalGraphFloat = PEvalGraphConst + FloatAst + FloatCmp
 
   sem pegValTy += | VFloat _ -> tyfloat_
 
+  sem pegReadback env += | VFloat f -> const_ tyfloat_ (CFloat {val = f})
+
   sem homogenizeValues replace st += | allVs & [VFloat f] ++ vs ->
     if forAll (lam v. match v with VFloat f2 then eqf f f2 else false) vs
     then (st, VFloat f)
@@ -1141,6 +1259,8 @@ lang PEvalGraphBool = PEvalGraphConst + BoolAst + BoolCmp
   sem pegGenPairs += | (VBool a, VBool b) -> eqBool a b
 
   sem pegValTy += | VBool _ -> tybool_
+
+  sem pegReadback env += | VBool b -> const_ tybool_ (CBool {val = b})
 
   sem homogenizeValues replace st += | allVs & [VBool b] ++ vs ->
     if forAll (lam v. match v with VBool b2 then eqBool b b2 else false) vs
@@ -1199,6 +1319,13 @@ lang PEvalGraphData = PEvalGraph + DataAst + DataDeclAst
     if nameEq a.ident b.ident then pegGenEmbeds a.body b.body else false
 
   sem pegValTy += | VConApp x -> x.ty
+
+  sem pegReadback env += | VConApp x -> TmConApp
+    { ident = x.ident
+    , body = pegReadback env x.body
+    , ty = x.ty
+    , info = NoInfo ()
+    }
 
   sem homogenizeValues replace st += | allVs & [VConApp x] ++ _ ->
     let check = lam v.
@@ -1288,6 +1415,12 @@ lang PEvalGraphRecord = PEvalGraph + RecordAst
     mapEq pegGenEmbeds a.bindings b.bindings
 
   sem pegValTy += | VRecord x -> x.ty
+
+  sem pegReadback env += | VRecord x -> TmRecord
+    { bindings = mapMap (pegReadback env) x.bindings
+    , ty = x.ty
+    , info = NoInfo ()
+    }
 
   sem homogenizeValues replace st += | allVs & [VRecord x] ++ _ ->
     let check = lam v.
@@ -1397,6 +1530,12 @@ lang PEvalGraphSeq = PEvalGraph + SeqAst + SeqTypeAst
 
   sem pegValTy += | VSeq x -> x.ty
 
+  sem pegReadback env += | VSeq x -> TmSeq
+    { tms = map (pegReadback env) x.vals
+    , ty = x.ty
+    , info = NoInfo ()
+    }
+
   sem homogenizeValues replace st += | allVs & [VSeq x] ++ _ ->
     let count = length x.vals in
     let check = lam v.
@@ -1496,6 +1635,8 @@ lang PEvalGraphSymb = PEvalGraphInt + SymbAst + SymbCmp
   sem pegGenPairs += | (VSymb _, VSymb _) -> true
 
   sem pegValTy += | VSymb _ -> ntycon_ (mapFindExn "Symbol" builtinTypeNames)
+
+  sem pegReadback env += | v & VSymb s -> const_ (pegValTy v) (CSymb {val = s})
 
   sem homogenizeValues replace st += | allVs & [VSymb s] ++ vs ->
     if forAll (lam v. match v with VSymb s2 then eqsym s s2 else false) vs
@@ -1813,7 +1954,7 @@ lang PEvalGraphSeqHigherOrderOp = PEvalGraphSeqOp
         (st, VSeq {ty = retTy, vals = vals})
       case VRef r then
         match pegFunArg env st elemTy [_seqElemTy r.ty] f with (st, fArg) in
-        pegEmit retTy st (IConstFCall {const = c, args = [Left fArg, Right seq]})
+        pegEmit retTy st (IConstFCall {const = c, args = [Left fArg, Right seq], ty = retTy})
       end
     else _wrongArity c)
 
@@ -1831,7 +1972,7 @@ lang PEvalGraphSeqHigherOrderOp = PEvalGraphSeqOp
       case VRef r then
         match pegFunArg env st elemTy [tyint_, _seqElemTy r.ty] f
         with (st, fArg) in
-        pegEmit retTy st (IConstFCall {const = c, args = [Left fArg, Right seq]})
+        pegEmit retTy st (IConstFCall {const = c, args = [Left fArg, Right seq], ty = retTy})
       end
     else _wrongArity c)
 
@@ -1844,7 +1985,7 @@ lang PEvalGraphSeqHigherOrderOp = PEvalGraphSeqOp
         (st, _vunit retTy)
       case VRef r then
         match pegFunArg env st retTy [_seqElemTy r.ty] f with (st, fArg) in
-        pegEmit retTy st (IConstFCall {const = c, args = [Left fArg, Right seq]})
+        pegEmit retTy st (IConstFCall {const = c, args = [Left fArg, Right seq], ty = retTy})
       end
     else _wrongArity c)
 
@@ -1861,7 +2002,7 @@ lang PEvalGraphSeqHigherOrderOp = PEvalGraphSeqOp
       case VRef r then
         match pegFunArg env st retTy [tyint_, _seqElemTy r.ty] f
         with (st, fArg) in
-        pegEmit retTy st (IConstFCall {const = c, args = [Left fArg, Right seq]})
+        pegEmit retTy st (IConstFCall {const = c, args = [Left fArg, Right seq], ty = retTy})
       end
     else _wrongArity c)
 
@@ -1873,7 +2014,7 @@ lang PEvalGraphSeqHigherOrderOp = PEvalGraphSeqOp
       case VRef r then
         match pegFunArg env st retTy [retTy, _seqElemTy r.ty] f with (st, fArg) in
         pegEmit retTy st
-          (IConstFCall {const = c, args = [Left fArg, Right acc, Right seq]})
+          (IConstFCall {const = c, args = [Left fArg, Right acc, Right seq], ty = retTy})
       end
     else _wrongArity c)
 
@@ -1885,7 +2026,7 @@ lang PEvalGraphSeqHigherOrderOp = PEvalGraphSeqOp
       case VRef r then
         match pegFunArg env st retTy [_seqElemTy r.ty, retTy] f with (st, fArg) in
         pegEmit retTy st
-          (IConstFCall {const = c, args = [Left fArg, Right acc, Right seq]})
+          (IConstFCall {const = c, args = [Left fArg, Right acc, Right seq], ty = retTy})
       end
     else _wrongArity c)
 
@@ -1902,7 +2043,7 @@ lang PEvalGraphSeqHigherOrderOp = PEvalGraphSeqOp
           (st, VSeq {ty = retTy, vals = vals})
         case VRef _ then
           match pegFunArg env st elemTy [tyint_] f with (st, fArg) in
-          pegEmit retTy st (IConstFCall {const = c, args = [Right n, Left fArg]})
+          pegEmit retTy st (IConstFCall {const = c, args = [Right n, Left fArg], ty = retTy})
         end
       else _wrongArity c)
 end
@@ -1948,8 +2089,7 @@ lang PEvalGraphTest =
   PEvalGraphChar + PEvalGraphCharPat + PEvalGraphFloat + PEvalGraphBool +
   PEvalGraphBoolPat + PEvalGraphData + PEvalGraphDataPat +
   PEvalGraphRecord + PEvalGraphRecordPat + PEvalGraphSeq + PEvalGraphArith +
-  PEvalGraphIO + PEvalGraphSymb + PEvalGraphShiftInt + PEvalGraphBitwiseInt +
-  PEvalGraphArithFloat +
+  PEvalGraphIO + PEvalGraphSymb + PEvalGraphShiftInt + PEvalGraphBitwiseInt + PEvalGraphArithFloat +
   PEvalGraphFloatIntConversion + PEvalGraphIntCharConversion +
   PEvalGraphFloatStringConversion + PEvalGraphCmpInt + PEvalGraphCmpFloat +
   PEvalGraphCmpChar + PEvalGraphCmpSymb + PEvalGraphSeqOp +
@@ -1980,26 +2120,35 @@ lang PEvalGraphTest =
   sem cmpPEGInstrH =
   | (IConstCall a, IConstCall b) ->
     let res = cmpConst a.const b.const in
-    if neqi res 0 then res else seqCmp cmpPEGVal a.args b.args
+    if neqi res 0 then res else
+    let res = seqCmp cmpPEGVal a.args b.args in
+    if neqi res 0 then res else cmpType a.ty b.ty
   | (IConstFCall a, IConstFCall b) ->
     let res = cmpConst a.const b.const in
     if neqi res 0 then res else
-    seqCmp (eitherCmp cmpPEGFunArg cmpPEGVal) a.args b.args
+    let res = seqCmp (eitherCmp cmpPEGFunArg cmpPEGVal) a.args b.args in
+    if neqi res 0 then res else cmpType a.ty b.ty
   -- The bodies are compared as printed, so that their bound names
   -- need not have the same symbols
   | (IOpaque a, IOpaque b) ->
     let res = mapCmp (eitherCmp cmpPEGFunArg cmpPEGVal) a.bindings b.bindings in
-    if neqi res 0 then res else cmpString (expr2str a.body) (expr2str b.body)
+    if neqi res 0 then res else
+    let res = cmpString (expr2str a.body) (expr2str b.body) in
+    if neqi res 0 then res else cmpType a.ty b.ty
   | (IExtCall a, IExtCall b) ->
     let res = nameCmp a.ident b.ident in
-    if neqi res 0 then res else seqCmp cmpPEGVal a.args b.args
+    if neqi res 0 then res else
+    let res = seqCmp cmpPEGVal a.args b.args in
+    if neqi res 0 then res else cmpType a.ty b.ty
   | (IBlockCall a, IBlockCall b) ->
     let res = nameCmp a.block b.block in
     if neqi res 0 then res else
     let res = seqCmp subi a.args b.args in
     if neqi res 0 then res else
     eitherCmp
-      (lam l. lam r. cmpPEGVal (lazyForce l) (lazyForce r))
+      (lam l. lam r.
+        let res = cmpType l.0 r.0 in
+        if neqi res 0 then res else cmpPEGVal (lazyForce l.1) (lazyForce r.1))
       (seqCmp cmpType)
       a.return
       b.return
@@ -2264,9 +2413,11 @@ recursive let desymbolizeInstr : PEGInstr -> PEGInstr = lam instr.
     ) in
   switch instr
   case IMatch x then IMatch {x with arms = map desymbolizeArm x.arms}
-  case IConstCall x then IConstCall {x with args = map desymbolizeVal x.args}
+  case IConstCall x then IConstCall
+    {x with args = map desymbolizeVal x.args, ty = desymbolizeType x.ty}
   case IConstFCall x then IConstFCall
-    { x with args = map
+    { x with ty = desymbolizeType x.ty
+    , args = map
       (eitherBiMap
         (lam fArg : PEGFunArg.
           { params = map desymbolizeVal fArg.params
@@ -2277,9 +2428,16 @@ recursive let desymbolizeInstr : PEGInstr -> PEGInstr = lam instr.
       x.args
     }
   case IExtCall x then IExtCall
-    {x with ident = desymbolizeName x.ident, args = map desymbolizeVal x.args}
+    { x with ident = desymbolizeName x.ident
+    , args = map desymbolizeVal x.args
+    , ty = desymbolizeType x.ty
+    }
   case IBlockCall x then IBlockCall
-    {x with return = eitherMapRight (map desymbolizeType) x.return}
+    { x with return = eitherBiMap
+      (lam l. (desymbolizeType l.0, l.1))
+      (map desymbolizeType)
+      x.return
+    }
   case IOpaque x then
     let desymbolizeArg = eitherBiMap
       (lam fArg : PEGFunArg.
@@ -2289,7 +2447,8 @@ recursive let desymbolizeInstr : PEGInstr -> PEGInstr = lam instr.
         })
       desymbolizeVal in
     IOpaque
-    { x with bindings = mapFromSeq nameCmp
+    { x with ty = desymbolizeType x.ty
+    , bindings = mapFromSeq nameCmp
       (map
         (lam b. (desymbolizeName b.0, desymbolizeArg b.1))
         (mapBindings x.bindings))
@@ -2491,7 +2650,7 @@ let vrecord_ : [(String, PEGVal)] -> PEGVal = lam bs.
 -- A call to `testResidual`, which is most of the instructions a test
 -- writes down
 let residual_ : PEGVal -> PEGInstr = lam arg.
-  IConstCall {const = CResidualIdentity (), args = [arg]} in
+  IConstCall {const = CResidualIdentity (), args = [arg], ty = pegValTy arg} in
 
 -- The name of the block, the `VRef`s passed to it, and the types of
 -- the values it returns
@@ -2500,10 +2659,11 @@ let blockCall_ : String -> [VRef] -> [Type] -> PEGInstr
     IBlockCall {block = nameNoSym name, args = args, return = Right tys} in
 
 -- As above, but for a call made while the block was still being
--- computed, which passes out the return value of the block as a whole
-let lazyBlockCall_ : String -> [VRef] -> PEGVal -> PEGInstr
-  = lam name. lam args. lam val.
-    IBlockCall {block = nameNoSym name, args = args, return = Left (lazyPure val)} in
+-- computed, which passes out the return value of the block as a whole,
+-- with the type of the call
+let lazyBlockCall_ : String -> [VRef] -> Type -> PEGVal -> PEGInstr
+  = lam name. lam args. lam ty. lam val.
+    IBlockCall {block = nameNoSym name, args = args, return = Left (ty, lazyPure val)} in
 
 -- The name, the types of the parameters, the instructions, the
 -- residual values returned, and how to build the return value from
@@ -2537,7 +2697,7 @@ utest callEvalF (prepare (strJoin "\n"
   [ "print \"foo\""
   ]))
 with
-  ( [ IConstCall {const = CPrint () , args = [vstr_ "foo"]}
+  ( [ IConstCall {const = CPrint () , args = [vstr_ "foo"], ty = tyunit_}
     ]
   , VRef {ty = tyunit_, ref = 0}
   )
@@ -2549,7 +2709,7 @@ utest callEvalF (prepare (strJoin "\n"
   , "muli x 2"
   ]))
 with
-  ( [ IConstCall {const = CPrint (), args = [vstr_ "bar"]}
+  ( [ IConstCall {const = CPrint (), args = [vstr_ "bar"], ty = tyunit_}
     ]
   , VInt 6
   )
@@ -2559,10 +2719,11 @@ utest callEvalF (prepare (strJoin "\n"
   [ "muli (testResidual 3) 2"
   ]))
 with
-  ( [ IConstCall {const = CResidualIdentity (), args = [VInt 3]}
+  ( [ IConstCall {const = CResidualIdentity (), args = [VInt 3], ty = tyint_}
     , IConstCall
       { const = CMuli ()
       , args = [VRef {ty = tyint_, ref = 0}, VInt 2]
+      , ty = tyint_
       }
     ]
   , VRef {ty = tyint_, ref = 1}
@@ -2573,10 +2734,11 @@ utest callEvalF (prepare (strJoin "\n"
   [ "addf (testResidual 1.5) 2.5"
   ]))
 with
-  ( [ IConstCall {const = CResidualIdentity (), args = [VFloat 1.5]}
+  ( [ IConstCall {const = CResidualIdentity (), args = [VFloat 1.5], ty = tyfloat_}
     , IConstCall
       { const = CAddf ()
       , args = [VRef {ty = tyfloat_, ref = 0}, VFloat 2.5]
+      , ty = tyfloat_
       }
     ]
   , VRef {ty = tyfloat_, ref = 1}
@@ -2587,10 +2749,11 @@ utest callEvalF (prepare (strJoin "\n"
   [ "concat (testResidual \"a\") \"b\""
   ]))
 with
-  ( [ IConstCall {const = CResidualIdentity (), args = [vstr_ "a"]}
+  ( [ IConstCall {const = CResidualIdentity (), args = [vstr_ "a"], ty = tystr_}
     , IConstCall
       { const = CConcat ()
       , args = [VRef {ty = tystr_, ref = 0}, vstr_ "b"]
+      , ty = tystr_
       }
     ]
   , VRef {ty = tystr_, ref = 1}
@@ -2600,15 +2763,15 @@ using eqInstrAndVal else ppInstrAndVal in
 
 -- === Externals ===
 
-let ext_ : String -> [PEGVal] -> PEGInstr = lam name. lam args.
-  IExtCall {ident = nameNoSym name, args = args} in
+let ext_ : String -> [PEGVal] -> Type -> PEGInstr = lam name. lam args. lam ty.
+  IExtCall {ident = nameNoSym name, args = args, ty = ty} in
 
 utest callEvalF (prepare (strJoin "\n"
   [ "external e : Float -> Float in"
   , "e 1.5"
   ]))
 with
-  ( [ ext_ "e" [VFloat 1.5]
+  ( [ ext_ "e" [VFloat 1.5] tyfloat_
     ]
   , VRef {ty = tyfloat_, ref = 0}
   )
@@ -2621,10 +2784,11 @@ utest callEvalF (prepare (strJoin "\n"
   , "addi (e 1 2.5) 3"
   ]))
 with
-  ( [ ext_ "e" [VInt 1, VFloat 2.5]
+  ( [ ext_ "e" [VInt 1, VFloat 2.5] tyint_
     , IConstCall
       { const = CAddi ()
       , args = [VRef {ty = tyint_, ref = 0}, VInt 3]
+      , ty = tyint_
       }
     ]
   , VRef {ty = tyint_, ref = 1}
@@ -2638,10 +2802,11 @@ utest callEvalF (prepare (strJoin "\n"
   , "addi e 1"
   ]))
 with
-  ( [ ext_ "e" []
+  ( [ ext_ "e" [] tyint_
     , IConstCall
       { const = CAddi ()
       , args = [VRef {ty = tyint_, ref = 0}, VInt 1]
+      , ty = tyint_
       }
     ]
   , VRef {ty = tyint_, ref = 1}
@@ -2657,11 +2822,12 @@ utest callEvalF (prepare (strJoin "\n"
   , "concat x y"
   ]))
 with
-  ( [ IConstCall {const = CReadLine (), args = [vunit_]}
-    , IConstCall {const = CReadLine (), args = [vunit_]}
+  ( [ IConstCall {const = CReadLine (), args = [vunit_], ty = tystr_}
+    , IConstCall {const = CReadLine (), args = [vunit_], ty = tystr_}
     , IConstCall
       { const = CConcat ()
       , args = [VRef {ty = tystr_, ref = 0}, VRef {ty = tystr_, ref = 1}]
+      , ty = tystr_
       }
     ]
   , VRef {ty = tystr_, ref = 2}
@@ -2673,10 +2839,11 @@ utest callEvalF (prepare (strJoin "\n"
   , "concat x x"
   ]))
 with
-  ( [ IConstCall {const = CReadLine (), args = [vunit_]}
+  ( [ IConstCall {const = CReadLine (), args = [vunit_], ty = tystr_}
     , IConstCall
       { const = CConcat ()
       , args = [VRef {ty = tystr_, ref = 0}, VRef {ty = tystr_, ref = 0}]
+      , ty = tystr_
       }
     ]
   , VRef {ty = tystr_, ref = 1}
@@ -2690,18 +2857,21 @@ utest callEvalF (prepare (strJoin "\n"
   , "concat a b"
   ]))
 with
-  ( [ IConstCall {const = CReadLine (), args = [vunit_]}
+  ( [ IConstCall {const = CReadLine (), args = [vunit_], ty = tystr_}
     , IConstCall
       { const = CConcat ()
       , args = [VRef {ty = tystr_, ref = 0}, vstr_ "a"]
+      , ty = tystr_
       }
     , IConstCall
       { const = CConcat ()
       , args = [VRef {ty = tystr_, ref = 0}, vstr_ "b"]
+      , ty = tystr_
       }
     , IConstCall
       { const = CConcat ()
       , args = [VRef {ty = tystr_, ref = 1}, VRef {ty = tystr_, ref = 2}]
+      , ty = tystr_
       }
     ]
   , VRef {ty = tystr_, ref = 3}
@@ -2718,14 +2888,16 @@ utest callEvalF (prepare (strJoin "\n"
   , "concat a b"
   ]))
 with
-  ( [ IConstCall {const = CReadLine (), args = [vunit_]}
+  ( [ IConstCall {const = CReadLine (), args = [vunit_], ty = tystr_}
     , IConstCall
       { const = CConcat ()
       , args = [VRef {ty = tystr_, ref = 0}, vstr_ "ab"]
+      , ty = tystr_
       }
     , IConstCall
       { const = CConcat ()
       , args = [vstr_ "ab", VRef {ty = tystr_, ref = 1}]
+      , ty = tystr_
       }
     ]
   , VRef {ty = tystr_, ref = 2}
@@ -2753,18 +2925,21 @@ utest callEvalF (prepare (strJoin "\n"
   , "concat (f \"a\") (f \"b\")"
   ]))
 with
-  ( [ IConstCall {const = CReadLine (), args = [vunit_]}
+  ( [ IConstCall {const = CReadLine (), args = [vunit_], ty = tystr_}
     , IConstCall
       { const = CConcat ()
       , args = [VRef {ty = tystr_, ref = 0}, vstr_ "a"]
+      , ty = tystr_
       }
     , IConstCall
       { const = CConcat ()
       , args = [VRef {ty = tystr_, ref = 0}, vstr_ "b"]
+      , ty = tystr_
       }
     , IConstCall
       { const = CConcat ()
       , args = [VRef {ty = tystr_, ref = 1}, VRef {ty = tystr_, ref = 2}]
+      , ty = tystr_
       }
     ]
   , VRef {ty = tystr_, ref = 3}
@@ -2776,11 +2951,12 @@ utest callEvalF (prepare (strJoin "\n"
   , "concat (f ()) (f ())"
   ]))
 with
-  ( [ IConstCall {const = CReadLine (), args = [vunit_]}
-    , IConstCall {const = CReadLine (), args = [vunit_]}
+  ( [ IConstCall {const = CReadLine (), args = [vunit_], ty = tystr_}
+    , IConstCall {const = CReadLine (), args = [vunit_], ty = tystr_}
     , IConstCall
       { const = CConcat ()
       , args = [VRef {ty = tystr_, ref = 0}, VRef {ty = tystr_, ref = 1}]
+      , ty = tystr_
       }
     ]
   , VRef {ty = tystr_, ref = 2}
@@ -2810,7 +2986,7 @@ utest callEvalF (prepare (strJoin "\n"
   ]))
 with
   ( [ residual_ (VInt 1)
-    , IConstCall {const = CAddi (), args = [VRef {ty = tyint_, ref = 0}, VInt 2]}
+    , IConstCall {const = CAddi (), args = [VRef {ty = tyint_, ref = 0}, VInt 2], ty = tyint_}
     ]
   , VRef {ty = tyint_, ref = 1}
   )
@@ -2827,8 +3003,8 @@ utest callEvalF (prepare (strJoin "\n"
   ]))
 with
   ( [ residual_ (VInt 1)
-    , IConstCall {const = CAddi (), args = [VRef {ty = tyint_, ref = 0}, VInt 2]}
-    , IConstCall {const = CSubi (), args = [VRef {ty = tyint_, ref = 1}, VInt 12]}
+    , IConstCall {const = CAddi (), args = [VRef {ty = tyint_, ref = 0}, VInt 2], ty = tyint_}
+    , IConstCall {const = CSubi (), args = [VRef {ty = tyint_, ref = 1}, VInt 12], ty = tyint_}
     ]
   , VRef {ty = tyint_, ref = 2}
   )
@@ -2851,7 +3027,7 @@ with
         [0] (vlam_ 2 [VRef {ty = tyint_, ref = 0}])
     , block_ "block1" [tyint_]
         [ IConstCall
-          {const = CAddi (), args = [VRef {ty = tyint_, ref = 0}, VInt 2]}
+          {const = CAddi (), args = [VRef {ty = tyint_, ref = 0}, VInt 2], ty = tyint_}
         ]
         [1] (VRef {ty = tyint_, ref = 0})
     ]
@@ -2880,9 +3056,9 @@ with
         [0] (vlam_ 4 [VRef {ty = tyint_, ref = 0}, VInt 2, VInt 3])
     , block_ "block2" [tyint_]
         [ IConstCall
-          {const = CAddi (), args = [VRef {ty = tyint_, ref = 0}, VInt 2]}
+          {const = CAddi (), args = [VRef {ty = tyint_, ref = 0}, VInt 2], ty = tyint_}
         , IConstCall
-          {const = CSubi (), args = [VRef {ty = tyint_, ref = 1}, VInt 12]}
+          {const = CSubi (), args = [VRef {ty = tyint_, ref = 1}, VInt 12], ty = tyint_}
         ]
         [2] (VRef {ty = tyint_, ref = 0})
     ]
@@ -2925,14 +3101,16 @@ utest callEvalF (prepare (strJoin "\n"
   , "concat (f (readLine ())) (f \"b\")"
   ]))
 with
-  ( [ IConstCall {const = CReadLine (), args = [vunit_]}
+  ( [ IConstCall {const = CReadLine (), args = [vunit_], ty = tystr_}
     , IConstCall
       { const = CConcat ()
       , args = [VRef {ty = tystr_, ref = 0}, vstr_ "!"]
+      , ty = tystr_
       }
     , IConstCall
       { const = CConcat ()
       , args = [VRef {ty = tystr_, ref = 1}, vstr_ "b!"]
+      , ty = tystr_
       }
     ]
   , VRef {ty = tystr_, ref = 2}
@@ -2991,7 +3169,7 @@ utest callEvalF (prepare (strJoin "\n"
   , "else concat \"no\" \"pe\""
   ]))
 with
-  ( [ IConstCall {const = CReadLine (), args = [vunit_]}
+  ( [ IConstCall {const = CReadLine (), args = [vunit_], ty = tystr_}
     ]
   , vstr_ "y!"
   )
@@ -3067,19 +3245,22 @@ utest callEvalF (prepare (strJoin "\n"
   , "rep 2 \"\""
   ]))
 with
-  ( [ IConstCall {const = CReadLine (), args = [vunit_]}
+  ( [ IConstCall {const = CReadLine (), args = [vunit_], ty = tystr_}
     , IConstCall
       { const = CConcat ()
       , args = [vstr_ "", VRef {ty = tystr_, ref = 0}]
+      , ty = tystr_
       }
-    , IConstCall {const = CReadLine (), args = [vunit_]}
+    , IConstCall {const = CReadLine (), args = [vunit_], ty = tystr_}
     , IConstCall
       { const = CConcat ()
       , args = [VRef {ty = tystr_, ref = 1}, VRef {ty = tystr_, ref = 2}]
+      , ty = tystr_
       }
     , IConstCall
       { const = CConcat ()
       , args = [VRef {ty = tystr_, ref = 3}, vstr_ "!"]
+      , ty = tystr_
       }
     ]
   , VRef {ty = tystr_, ref = 4}
@@ -3094,7 +3275,7 @@ utest callEvalF (prepare (strJoin "\n"
   , "match x with 0 then 1 else 2"
   ]))
 with
-  ( [ IConstCall {const = CResidualIdentity (), args = [VInt 3]}
+  ( [ IConstCall {const = CResidualIdentity (), args = [VInt 3], ty = tyint_}
     , IMatch
       { target = 0
       , arms =
@@ -3113,7 +3294,7 @@ utest callEvalF (prepare (strJoin "\n"
   , "match x with 0 then 1 else 1"
   ]))
 with
-  ( [ IConstCall {const = CResidualIdentity (), args = [VInt 3]}
+  ( [ IConstCall {const = CResidualIdentity (), args = [VInt 3], ty = tyint_}
     , IMatch
       { target = 0
       , arms = [(pint_ 0, [], []), (pvarw_, [], [])]
@@ -3130,7 +3311,7 @@ utest callEvalF (prepare (strJoin "\n"
   , "match x with 0 then (1, 2) else (1, 3)"
   ]))
 with
-  ( [ IConstCall {const = CResidualIdentity (), args = [VInt 3]}
+  ( [ IConstCall {const = CResidualIdentity (), args = [VInt 3], ty = tyint_}
     , IMatch
       { target = 0
       , arms =
@@ -3152,6 +3333,7 @@ with
   ( [ IConstCall
       { const = CResidualIdentity ()
       , args = [vrecord_ [("a", VInt 1), ("b", VInt 2)]]
+      , ty = tyrecord_ [("a", tyint_), ("b", tyint_)]
       }
     , IMatch
       { target = 0
@@ -3180,6 +3362,7 @@ with
   ( [ IConstCall
       { const = CResidualIdentity ()
       , args = [vconapp_ "Foo" "Bar" (VInt 4)]
+      , ty = tycon_ "Foo"
       }
     , IMatch
       { target = 0
@@ -3207,6 +3390,7 @@ with
   ( [ IConstCall
       { const = CResidualIdentity ()
       , args = [vconapp_ "Foo" "Bar" (VInt 4)]
+      , ty = tycon_ "Foo"
       }
     , IMatch
       { target = 0
@@ -3391,6 +3575,7 @@ with
         [ IConstCall
           { const = CSubi ()
           , args = [VRef {ty = tyint_, ref = 0}, VRef {ty = tyint_, ref = 1}]
+          , ty = tyint_
           }
         , residual_ (VRef {ty = tyint_, ref = 2})
         ]
@@ -3489,7 +3674,7 @@ with
       { target = 1
       , arms =
         [ ( pint_ 0
-          , [lazyBlockCall_ "block0" [1] (VRef {ty = tyint_, ref = 0})]
+          , [lazyBlockCall_ "block0" [1] tyint_ (VRef {ty = tyint_, ref = 0})]
           , [VRef {ty = tyint_, ref = 2}]
           )
         , (pvarw_, [], [VRef {ty = tyint_, ref = 1}])
@@ -3502,7 +3687,7 @@ with
           { target = 1
           , arms =
             [ ( pint_ 0
-              , [lazyBlockCall_ "block0" [1] (VRef {ty = tyint_, ref = 0})]
+              , [lazyBlockCall_ "block0" [1] tyint_ (VRef {ty = tyint_, ref = 0})]
               , [VRef {ty = tyint_, ref = 2}]
               )
             , (pvarw_, [], [VRef {ty = tyint_, ref = 1}])
@@ -3532,8 +3717,8 @@ with
         [ (pint_ 0, [], [VInt 0])
         , ( pvarw_
           , [ IConstCall
-              {const = CSubi (), args = [VRef {ty = tyint_, ref = 0}, VInt 1]}
-            , lazyBlockCall_ "block0" [1] (VRef {ty = tyint_, ref = 0})
+              {const = CSubi (), args = [VRef {ty = tyint_, ref = 0}, VInt 1], ty = tyint_}
+            , lazyBlockCall_ "block0" [1] tyint_ (VRef {ty = tyint_, ref = 0})
             ]
           , [VRef {ty = tyint_, ref = 2}]
           )
@@ -3547,9 +3732,9 @@ with
             [ (pint_ 0, [], [VInt 1])
             , ( pvarw_
               , [ IConstCall
-                  {const = CSubi (), args = [VRef {ty = tyint_, ref = 0}, VInt 1]}
+                  {const = CSubi (), args = [VRef {ty = tyint_, ref = 0}, VInt 1], ty = tyint_}
                 , residual_ (VInt 2)
-                , lazyBlockCall_ "block1" [2, 1] (VRef {ty = tyint_, ref = 0})
+                , lazyBlockCall_ "block1" [2, 1] tyint_ (VRef {ty = tyint_, ref = 0})
                 ]
               , [VRef {ty = tyint_, ref = 3}]
               )
@@ -3564,10 +3749,10 @@ with
             [ (pint_ 0, [], [VRef {ty = tyint_, ref = 0}])
             , ( pvarw_
               , [ IConstCall
-                  {const = CAddi (), args = [VRef {ty = tyint_, ref = 0}, VInt 1]}
+                  {const = CAddi (), args = [VRef {ty = tyint_, ref = 0}, VInt 1], ty = tyint_}
                 , IConstCall
-                  {const = CSubi (), args = [VRef {ty = tyint_, ref = 1}, VInt 1]}
-                , lazyBlockCall_ "block1" [2, 3] (VRef {ty = tyint_, ref = 0})
+                  {const = CSubi (), args = [VRef {ty = tyint_, ref = 1}, VInt 1], ty = tyint_}
+                , lazyBlockCall_ "block1" [2, 3] tyint_ (VRef {ty = tyint_, ref = 0})
                 ]
               , [VRef {ty = tyint_, ref = 4}]
               )
@@ -3604,7 +3789,7 @@ with
       { target = 1
       , arms =
         [ ( pint_ 0
-          , [lazyBlockCall_ "block0" [1] (VRef {ty = tyint_, ref = 0})]
+          , [lazyBlockCall_ "block0" [1] tyint_ (VRef {ty = tyint_, ref = 0})]
           , [VRef {ty = tyint_, ref = 2}]
           )
         , (pvarw_, [], [VRef {ty = tyint_, ref = 1}])
@@ -3618,7 +3803,7 @@ with
           { target = 1
           , arms =
             [ ( pint_ 1
-              , [lazyBlockCall_ "block1" [1] (VRef {ty = tyint_, ref = 0})]
+              , [lazyBlockCall_ "block1" [1] tyint_ (VRef {ty = tyint_, ref = 0})]
               , [VRef {ty = tyint_, ref = 2}]
               )
             , (pvarw_, [], [VRef {ty = tyint_, ref = 1}])
@@ -3706,12 +3891,14 @@ with
     , IConstCall
       { const = CAddi ()
       , args = [VInt 3, VRef {ty = tyint_, ref = 1}]
+      , ty = tyint_
       }
     ]
   , [ block_ "block0" [tyint_]
         [ IConstCall
           { const = CAddi ()
           , args = [VRef {ty = tyint_, ref = 0}, VInt 1]
+          , ty = tyint_
           }
         ]
         [1] (VRef {ty = tyint_, ref = 0})
@@ -3737,18 +3924,20 @@ utest callEvalFWith inlineNonRecursive (prepare (strJoin "\n"
 with
   ( [ residual_ (VInt 3)
     , residual_ (VRef {ty = tyint_, ref = 0})
-    , lazyBlockCall_ "block0" [1] (VRef {ty = tyint_, ref = 0})
+    , lazyBlockCall_ "block0" [1] tyint_ (VRef {ty = tyint_, ref = 0})
     , IConstCall
       { const = CAddi ()
       , args = [VRef {ty = tyint_, ref = 2}, VInt 1]
+      , ty = tyint_
       }
     ]
   , [ block_ "block0" [tyint_]
         [ residual_ (VRef {ty = tyint_, ref = 0})
-        , lazyBlockCall_ "block0" [1] (VRef {ty = tyint_, ref = 0})
+        , lazyBlockCall_ "block0" [1] tyint_ (VRef {ty = tyint_, ref = 0})
         , IConstCall
           { const = CAddi ()
           , args = [VRef {ty = tyint_, ref = 2}, VInt 1]
+          , ty = tyint_
           }
         ]
         [3] (VRef {ty = tyint_, ref = 0})
@@ -3775,7 +3964,7 @@ with
     ]
   , [ block_ "block0" [tyint_]
         [ residual_ (VRef {ty = tyint_, ref = 0})
-        , lazyBlockCall_ "block0" [1] (VRef {ty = tyint_, ref = 0})
+        , lazyBlockCall_ "block0" [1] tyint_ (VRef {ty = tyint_, ref = 0})
         , blockCall_ "block1" [2] [tyint_]
         ]
         [3] (VRef {ty = tyint_, ref = 0})
@@ -3783,6 +3972,7 @@ with
         [ IConstCall
           { const = CAddi ()
           , args = [VRef {ty = tyint_, ref = 0}, VInt 1]
+          , ty = tyint_
           }
         ]
         [1] (VRef {ty = tyint_, ref = 0})
@@ -3809,7 +3999,7 @@ with
     , blockCall_ "block0" [0] []
     ]
   , [ block_ "block0" [tyseq_ tyint_]
-        [ lazyBlockCall_ "block1" [0] (VRef {ty = tyseq_ tyint_, ref = 0})
+        [ lazyBlockCall_ "block1" [0] (tyseq_ tyint_) (VRef {ty = tyseq_ tyint_, ref = 0})
         , blockCall_ "block2" [1] [tyseq_ tyint_]
         ]
         [] (VInt 1)
@@ -3846,7 +4036,7 @@ with
           { target = 2
           , arms =
             [ ( pint_ 0
-              , [lazyBlockCall_ "block0" [1] (VRef {ty = tyint_, ref = 0})]
+              , [lazyBlockCall_ "block0" [1] tyint_ (VRef {ty = tyint_, ref = 0})]
               , [VRef {ty = tyint_, ref = 3}]
               )
             , (pvarw_, [], [VRef {ty = tyint_, ref = 1}])
@@ -3880,16 +4070,16 @@ with
     , blockCall_ "block0" [0] [tyint_]
     ]
   , [ block_ "block0" [tyint_]
-        [ lazyBlockCall_ "block1" [] (VRef {ty = tyunknown_, ref = 0})
+        [ lazyBlockCall_ "block1" [] (tyseq_ (tyvar_ "a")) (VRef {ty = tyseq_ (tyvar_ "a"), ref = 0})
         , blockCall_ "block2" [1] [tyseq_ (tyvar_ "a")]
         ]
         [0] (VRef {ty = tyint_, ref = 0})
     , block_ "block1" []
-        [residual_ (VSeq {ty = tyunknown_, vals = []})]
-        [0] (VRef {ty = tyunknown_, ref = 0})
+        [residual_ (VSeq {ty = tyseq_ (tyvar_ "a"), vals = []})]
+        [0] (VRef {ty = tyseq_ (tyvar_ "a"), ref = 0})
     , block_ "block2" [tyseq_ (tyvar_ "a")]
-        [residual_ (VRef {ty = tyunknown_, ref = 0})]
-        [1] (VRef {ty = tyunknown_, ref = 0})
+        [residual_ (VRef {ty = tyseq_ (tyvar_ "a"), ref = 0})]
+        [1] (VRef {ty = tyseq_ (tyvar_ "a"), ref = 0})
     ]
   , VRef {ty = tyint_, ref = 1}
   )
@@ -3912,16 +4102,16 @@ with
     , blockCall_ "block0" [0] [tyint_]
     ]
   , [ block_ "block0" [tyint_]
-        [ lazyBlockCall_ "block1" [] (VRef {ty = tyunknown_, ref = 0})
+        [ lazyBlockCall_ "block1" [] (tyseq_ tyunknown_) (VRef {ty = tyseq_ tyunknown_, ref = 0})
         , blockCall_ "block2" [1] [tyseq_ tyunknown_]
         ]
         [0] (VRef {ty = tyint_, ref = 0})
     , block_ "block1" []
-        [residual_ (VSeq {ty = tyunknown_, vals = []})]
-        [0] (VRef {ty = tyunknown_, ref = 0})
+        [residual_ (VSeq {ty = tyseq_ tyunknown_, vals = []})]
+        [0] (VRef {ty = tyseq_ tyunknown_, ref = 0})
     , block_ "block2" [tyseq_ tyunknown_]
-        [residual_ (VRef {ty = tyunknown_, ref = 0})]
-        [1] (VRef {ty = tyunknown_, ref = 0})
+        [residual_ (VRef {ty = tyseq_ tyunknown_, ref = 0})]
+        [1] (VRef {ty = tyseq_ tyunknown_, ref = 0})
     ]
   , VRef {ty = tyint_, ref = 1}
   )
@@ -3944,13 +4134,13 @@ with
     , blockCall_ "block2" [] [tyint_]
     ]
   , [ block_ "block0" []
-        [lazyBlockCall_ "block1" [] (VRef {ty = tyint_, ref = 0})]
+        [lazyBlockCall_ "block1" [] tyint_ (VRef {ty = tyint_, ref = 0})]
         [0] (VRef {ty = tyint_, ref = 0})
     , block_ "block1" []
         [residual_ (VInt 2)]
         [0] (VRef {ty = tyint_, ref = 0})
     , block_ "block2" []
-        [lazyBlockCall_ "block1" [] (VRef {ty = tyint_, ref = 0})]
+        [lazyBlockCall_ "block1" [] tyint_ (VRef {ty = tyint_, ref = 0})]
         [0] (VRef {ty = tyint_, ref = 0})
     ]
   , vrecord_
@@ -3976,13 +4166,13 @@ with
     , blockCall_ "block2" [] [tyint_]
     ]
   , [ block_ "block0" []
-        [lazyBlockCall_ "block1" [] (VRef {ty = tyint_, ref = 0})]
+        [lazyBlockCall_ "block1" [] tyint_ (VRef {ty = tyint_, ref = 0})]
         [0] (VRef {ty = tyint_, ref = 0})
     , block_ "block1" []
         [residual_ (VInt 2)]
         [0] (VRef {ty = tyint_, ref = 0})
     , block_ "block2" []
-        [lazyBlockCall_ "block1" [] (VRef {ty = tyint_, ref = 0})]
+        [lazyBlockCall_ "block1" [] tyint_ (VRef {ty = tyint_, ref = 0})]
         [0] (VRef {ty = tyint_, ref = 0})
     ]
   , vrecord_
@@ -4010,6 +4200,7 @@ with
         , (nameNoSym "y", Right (VInt 2))
         ]
       , body = addi_ (var_ "x") (var_ "y")
+      , ty = tyint_
       }
     ]
   , VRef {ty = tyint_, ref = 1}
@@ -4035,12 +4226,14 @@ with
           )
         ]
       , body = app_ (var_ "g") (int_ 2)
+      , ty = tyint_
       }
     ]
   , [ block_ "block0" [tyint_]
         [ IConstCall
           { const = CAddi ()
           , args = [VInt 1, VRef {ty = tyint_, ref = 0}]
+          , ty = tyint_
           }
         ]
         [1] (VRef {ty = tyint_, ref = 0})
@@ -4066,16 +4259,19 @@ with
           )
         ]
       , body = app_ (var_ "g") (char_ 'c')
+      , ty = tyint_
       }
     ]
   , [ block_ "block0" [tychar_]
         [ IConstCall
           { const = CChar2Int ()
           , args = [VRef {ty = tychar_, ref = 0}]
+          , ty = tyint_
           }
         , IConstCall
           { const = CAddi ()
           , args = [VInt 1, VRef {ty = tyint_, ref = 1}]
+          , ty = tyint_
           }
         ]
         [2] (VRef {ty = tyint_, ref = 0})
@@ -4102,6 +4298,7 @@ with
           )
         ]
       , body = app_ (var_ "id") (char_ 'c')
+      , ty = tychar_
       }
     ]
   , [ block_ "block0" [tychar_]
@@ -4130,12 +4327,14 @@ with
           )
         ]
       , body = ulam_ "y" (app_ (var_ "f") (app_ (var_ "f") (var_ "y")))
+      , ty = tyarrow_ tyint_ tyint_
       }
     ]
   , [ block_ "block0" [tyint_]
         [ IConstCall
           { const = CAddi ()
           , args = [VRef {ty = tyint_, ref = 0}, VInt 1]
+          , ty = tyint_
           }
         ]
         [1] (VRef {ty = tyint_, ref = 0})
@@ -4166,12 +4365,14 @@ with
           )
         ]
       , body = app_ (var_ "g") (int_ 2)
+      , ty = tyint_
       }
     ]
   , [ block_ "block0" [tyint_, tyint_]
         [ IConstCall
           { const = CAddi ()
           , args = [VRef {ty = tyint_, ref = 0}, VRef {ty = tyint_, ref = 1}]
+          , ty = tyint_
           }
         ]
         [2] (VRef {ty = tyint_, ref = 0})
@@ -4201,6 +4402,7 @@ with
         [ IConstCall
           { const = CAddi ()
           , args = [VRef {ty = tyint_, ref = 0}, VInt 1]
+          , ty = tyint_
           }
         ]
         [1] (VRef {ty = tyint_, ref = 0})
@@ -4228,6 +4430,7 @@ with
         [ IConstCall
           { const = CAddi ()
           , args = [VRef {ty = tyint_, ref = 0}, VInt 2]
+          , ty = tyint_
           }
         ]
         [1] (VRef {ty = tyint_, ref = 0})
@@ -4269,6 +4472,7 @@ with
     , IConstCall
       { const = CAddi ()
       , args = [VRef {ty = tyint_, ref = 1}, VInt 10]
+      , ty = tyint_
       }
     ]
   , VRef {ty = tyint_, ref = 2}
@@ -4339,12 +4543,14 @@ with
           }
         , Right (VRef {ty = tyseq_ tyint_, ref = 0})
         ]
+      , ty = tyseq_ tyint_
       }
     ]
   , [ block_ "block0" [tyint_]
         [ IConstCall
           { const = CAddi ()
           , args = [VRef {ty = tyint_, ref = 0}, VInt 1]
+          , ty = tyint_
           }
         ]
         [1] (VRef {ty = tyint_, ref = 0})
@@ -4374,12 +4580,14 @@ with
           }
         , Right (VRef {ty = tyseq_ tyint_, ref = 1})
         ]
+      , ty = tyseq_ tyint_
       }
     ]
   , [ block_ "block0" [tyint_, tyint_]
         [ IConstCall
           { const = CAddi ()
           , args = [VRef {ty = tyint_, ref = 0}, VRef {ty = tyint_, ref = 1}]
+          , ty = tyint_
           }
         ]
         [2] (VRef {ty = tyint_, ref = 0})
@@ -4413,12 +4621,14 @@ with
           }
         , Right (VRef {ty = tyseq_ tyint_, ref = 0})
         ]
+      , ty = tyseq_ tyint_
       }
     ]
   , [ block_ "block0" [tyint_, tyint_]
         [ IConstCall
           { const = CAddi ()
           , args = [VRef {ty = tyint_, ref = 0}, VRef {ty = tyint_, ref = 1}]
+          , ty = tyint_
           }
         ]
         [2] (VRef {ty = tyint_, ref = 0})
@@ -4435,8 +4645,8 @@ utest callEvalF (prepare (strJoin "\n"
   , "iter f [\"a\", \"b\"]"
   ]))
 with
-  ( [ IConstCall {const = CPrint (), args = [vstr_ "a"]}
-    , IConstCall {const = CPrint (), args = [vstr_ "b"]}
+  ( [ IConstCall {const = CPrint (), args = [vstr_ "a"], ty = tyunit_}
+    , IConstCall {const = CPrint (), args = [vstr_ "b"], ty = tyunit_}
     ]
   , vunit_
   )
@@ -4458,10 +4668,11 @@ with
           }
         , Right (VRef {ty = tyseq_ tystr_, ref = 0})
         ]
+      , ty = tyunit_
       }
     ]
   , [ block_ "block0" [tystr_]
-        [ IConstCall {const = CPrint (), args = [VRef {ty = tystr_, ref = 0}]}
+        [ IConstCall {const = CPrint (), args = [VRef {ty = tystr_, ref = 0}], ty = tyunit_}
         ]
         [1] (VRef {ty = tyunit_, ref = 0})
     ]
@@ -4474,8 +4685,8 @@ utest callEvalF (prepare (strJoin "\n"
   , "iteri f [\"ab\", \"cd\"]"
   ]))
 with
-  ( [ IConstCall {const = CPrint (), args = [vstr_ "a"]}
-    , IConstCall {const = CPrint (), args = [vstr_ "d"]}
+  ( [ IConstCall {const = CPrint (), args = [vstr_ "a"], ty = tyunit_}
+    , IConstCall {const = CPrint (), args = [vstr_ "d"], ty = tyunit_}
     ]
   , vunit_
   )
@@ -4497,10 +4708,11 @@ with
           }
         , Right (VRef {ty = tyseq_ tystr_, ref = 0})
         ]
+      , ty = tyunit_
       }
     ]
   , [ block_ "block0" [tyint_, tystr_]
-        [ IConstCall {const = CPrint (), args = [VRef {ty = tystr_, ref = 1}]}
+        [ IConstCall {const = CPrint (), args = [VRef {ty = tystr_, ref = 1}], ty = tyunit_}
         ]
         [2] (VRef {ty = tyunit_, ref = 0})
     ]
@@ -4536,12 +4748,14 @@ with
         , Right (VRef {ty = tyint_, ref = 0})
         , Right (VRef {ty = tyseq_ tyint_, ref = 1})
         ]
+      , ty = tyint_
       }
     ]
   , [ block_ "block0" [tyint_, tyint_]
         [ IConstCall
           { const = CAddi ()
           , args = [VRef {ty = tyint_, ref = 0}, VRef {ty = tyint_, ref = 1}]
+          , ty = tyint_
           }
         ]
         [2] (VRef {ty = tyint_, ref = 0})
@@ -4577,12 +4791,14 @@ with
         , Right (VRef {ty = tyint_, ref = 0})
         , Right (VRef {ty = tyseq_ tyint_, ref = 1})
         ]
+      , ty = tyint_
       }
     ]
   , [ block_ "block0" [tyint_, tyint_]
         [ IConstCall
           { const = CSubi ()
           , args = [VRef {ty = tyint_, ref = 0}, VRef {ty = tyint_, ref = 1}]
+          , ty = tyint_
           }
         ]
         [2] (VRef {ty = tyint_, ref = 0})
@@ -4625,12 +4841,14 @@ with
           , ret = VRef {ty = tyint_, ref = 2}
           }
         ]
+      , ty = tyseq_ tyint_
       }
     ]
   , [ block_ "block0" [tyint_]
         [ IConstCall
           { const = CMuli ()
           , args = [VRef {ty = tyint_, ref = 0}, VInt 2]
+          , ty = tyint_
           }
         ]
         [1] (VRef {ty = tyint_, ref = 0})
