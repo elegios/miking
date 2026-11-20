@@ -27,6 +27,7 @@ let coerce : all a. all b. TyEq a b -> a -> b = lam. unsafeCoerce
 
 type WithTyEq a b x
 
+let withTyEq : all a. all x. x -> WithTyEq a a x = unsafeCoerce
 let tyEqPack : all a. all b. all x. TyEq a b -> x -> WithTyEq a b x = lam. lam x. unsafeCoerce x
 let tyEqUnpackEq : all a. all b. all x. WithTyEq a b x -> TyEq a b = lam. unsafeCoerce ()
 let tyEqUnpackVal : all a. all b. all x. WithTyEq a b x -> x = unsafeCoerce

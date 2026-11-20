@@ -54,6 +54,18 @@ let linRegAllocMaxUsed : all x. LinearRegAlloc x -> Lazy (Option Int)
 let linRegAllocAssignments : all x. LinearRegAlloc x -> Lazy (Map x Int)
   = lam lra. lazy (lam. (lazyForce lra.forwardState).assignments)
 
+-- Do compaction, moving `nextFree` down if possible (and filtering
+-- `freeInternal` as appropriate)
+let _linRegAllocCompact
+  : all x. {assignments : Map x Int, usedInternal : Set Int, freeInternal : Set Int, nextFree : Int}
+  -> {assignments : Map x Int, usedInternal : Set Int, freeInternal : Set Int, nextFree : Int}
+  = lam st.
+    let maxIdx = optionMapOr -1 (lam x. x.0) (mapGetMax st.usedInternal) in
+    if eqi (addi maxIdx 1) st.nextFree then st else
+    { st with freeInternal = setFilter (lam x. lti x maxIdx) st.freeInternal
+    , nextFree = addi maxIdx 1
+    }
+
 let linRegAllocUpdate
   : all x. {used : Set x, defined : [x]}
   -> LinearRegAlloc x
@@ -103,13 +115,7 @@ let linRegAllocUpdate
         else st in
       let st = foldl addDef st x.defined in
 
-      -- Do compaction, moving `nextFree` down if possible (and
-      -- filtering `freeInternal` as appropriate)
-      let maxIdx = optionMapOr -1 (lam x. x.0) (mapGetMax st.usedInternal) in
-      if eqi (addi maxIdx 1) st.nextFree then st else
-      { st with freeInternal = setFilter (lam x. lti x maxIdx) st.freeInternal
-      , nextFree = addi maxIdx 1
-      }
+      _linRegAllocCompact st
     ) in
 
     {lra with futureLive = futureLive, forwardState = futureState}
@@ -117,7 +123,33 @@ let linRegAllocUpdate
 -- This models split control-flow, where all splits keep flowing from
 -- the original, but they'll never rejoin. Each split must get a call
 -- to `linRegAllocDone`.
-let linRegAllocSplit : all x. Int -> LinearRegAlloc x -> [LinearRegAlloc x] = never
+let linRegAllocSplit : all x. Int -> LinearRegAlloc x -> [LinearRegAlloc x]
+  = lam n. lam lra.
+    let pastLive = lra.futureLive in
+    let futureLives = create n
+      (lam. mkThunk (lazy (lam. "LinearRegAlloc split futureLive"))) in
+
+    pastLive.lazy (lam.
+      pastLive.blackhole ();
+      pastLive.write
+        (foldl (lam acc. lam t. setUnion acc (t.read ())) (setEmpty lra.cmp) futureLives)
+    );
+
+    let pastState = lra.forwardState in
+    let mkSplit = lam futureLive.
+      let futureState = lazy (lam.
+        let st = lazyForce pastState in
+        let futureLive = futureLive.read () in
+        let dropDead = lam st. lam x. lam idx.
+          if setMem x futureLive then st else
+          { st with assignments = mapRemove x st.assignments
+          , usedInternal = setRemove idx st.usedInternal
+          , freeInternal = setInsert idx st.freeInternal
+          } in
+        _linRegAllocCompact (mapFoldWithKey dropDead st st.assignments)
+      ) in
+      {lra with futureLive = futureLive, forwardState = futureState} in
+    map mkSplit futureLives
 
 let linRegAllocDone : all x. LinearRegAlloc x -> () = lam lra. lra.futureLive.write (setEmpty lra.cmp)
 
@@ -218,6 +250,45 @@ with
   , ([('b', 1), ('c', 0)], Some 1)
   , ([], None ())
   , ([], None ())
+  ]
+using eqRun in
+
+-- Splitting drops what is dead in each split, without moving anything
+-- else
+-- a = ...
+-- b = ...
+-- split:
+-- 1. f a       (b is dead in this split, its slot is compacted away)
+-- 2. c = ...   (a is dead in this split, c reuses its slot)
+--    f b c
+let runSplit = lam.
+  let observe = lam lra.
+    (linRegAllocAssignments lra, linRegAllocMaxUsed lra) in
+  let lra = linRegAllocMk cmpChar in
+  let lra = linRegAllocUpdate {used = s "", defined = "a"} lra in
+  let lra = linRegAllocUpdate {used = s "", defined = "b"} lra in
+  let beforeSplit = observe lra in
+  match linRegAllocSplit 2 lra with [l, r] in
+  let lStart = observe l in
+  let l = linRegAllocUpdate {used = s "a", defined = ""} l in
+  let lEnd = observe l in
+  linRegAllocDone l;
+  let rStart = observe r in
+  let r = linRegAllocUpdate {used = s "", defined = "c"} r in
+  let rMid = observe r in
+  let r = linRegAllocUpdate {used = s "bc", defined = ""} r in
+  linRegAllocDone r;
+  map
+    (lam o. (lazyForce o.0, lazyForce o.1))
+    [beforeSplit, lStart, lEnd, rStart, rMid] in
+
+utest runSplit ()
+with
+  [ ([('a', 0), ('b', 1)], Some 1)
+  , ([('a', 0)], Some 0)
+  , ([], None ())
+  , ([('b', 1)], Some 1)
+  , ([('b', 1), ('c', 0)], Some 1)
   ]
 using eqRun in
 

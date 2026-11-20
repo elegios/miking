@@ -133,6 +133,12 @@ lang PEvalGraph = Ast + NamedPat + VarAst + RecLetsDeclAst + MExprCmp + PrettyPr
   -- before `first`.
   sem pegInstrReferences : VRef -> PEGInstr -> Set VRef
 
+  -- Folds over the instructions directly nested in an instruction
+  -- (e.g., in the arms of an `IMatch`), but not those in other blocks
+  -- TODO(vipa, 2026-11-20): Maybe replace with a `smapAccumL` and a default implementation?
+  sem sfold_PEGInstr_PEGInstr : all acc. (acc -> PEGInstr -> acc) -> acc -> PEGInstr -> acc
+  sem sfold_PEGInstr_PEGInstr f acc = | _ -> acc
+
   sem pegInstrsReferences : VRef -> Set VRef -> [PEGInstr] -> Set VRef
   sem pegInstrsReferences first acc = | instrs ->
     foldl (lam acc. lam instr. setUnion acc (pegInstrReferences first instr))
@@ -141,10 +147,7 @@ lang PEvalGraph = Ast + NamedPat + VarAst + RecLetsDeclAst + MExprCmp + PrettyPr
   -- The number of `VRef`s an instruction defines
   sem pegInstrRetCount : PEGInstr -> Int
 
-  -- The types of the `VRef`s an instruction defines. `IEvent` (in
-  -- `./compile.mc`) has no case: its instruction stores only the
-  -- event, and what type the `VRef` it defines should have depends on
-  -- how events are represented at runtime, which isn't settled yet.
+  -- The types of the `VRef`s an instruction defines.
   sem pegInstrRetTypes : PEGInstr -> [Type]
 
   type PEGBlock =
@@ -485,6 +488,9 @@ lang PEvalGraphConst = PEvalGraph + ConstAst + Cmp + ConstPrettyPrint + TyConst
   | IConstCall x -> foldl (pegValReferences first) (setEmpty subi) x.args
   | IConstFCall x ->
     foldl (pegEitherFunArgReferences first) (setEmpty subi) x.args
+
+  sem sfold_PEGInstr_PEGInstr f acc += | IConstFCall x ->
+    foldl (lam acc. lam a. match a with Left fArg then f acc fArg.instr else acc) acc x.args
 
   sem pegInstrRetCount +=
   | IConstCall _ -> 1
@@ -902,6 +908,11 @@ lang PEvalGraphOpaque =
       (lam acc. lam. pegEitherFunArgReferences first acc)
       (setEmpty subi) x.bindings
 
+  sem sfold_PEGInstr_PEGInstr f acc += | IOpaque x ->
+    mapFoldWithKey
+      (lam acc. lam. lam b. match b with Left fArg then f acc fArg.instr else acc)
+      acc x.bindings
+
   sem pegInstrRetCount += | IOpaque _ -> 1
 
   sem pegInstrRetTypes += | IOpaque x -> [x.ty]
@@ -1075,6 +1086,9 @@ lang PEvalGraphMatch = PEvalGraph + MatchAst + VarAst + NamedPat
       let acc = pegInstrsReferences first acc instrs in
       foldl (pegValReferences first) acc vals in
     foldl armReferences (pegVRefReference first (setEmpty subi) x.target) x.arms
+
+  sem sfold_PEGInstr_PEGInstr f acc += | IMatch x ->
+    foldl (lam acc. lam arm. foldl f acc arm.1) acc x.arms
 
   sem pegInstrToString firstVRef += | IMatch x ->
     let armToString = lam arm.
@@ -1580,6 +1594,17 @@ utest
   with (1, VRef {ty = tyunknown_, ref = 0}, [[a], [b]])
   using _homogenizeTestEq cmpPEGVal
 in () with ()
+
+-- `unsafeCoerce` is the identity when the argument already has the
+-- result type, otherwise it residualizes.
+lang PEvalGraphUnsafeCoerce = PEvalGraphConst + UnsafeCoerceAst
+  sem mkDeltaF += | c & CUnsafeCoerce _ -> VConstF (lam env. lam st. lam ty. lam args.
+    match args with [v] then
+      if eqi 0 (cmpType (pegValTy v) ty) then (st, v)
+      else pegEmit ty st (IConstCall {const = c, args = args, ty = ty})
+    else error "Wrong number of arguments to unsafeCoerce in mkDeltaF!")
+end
+
 
 lang PEvalGraphArith = PEvalGraphInt + PEvalGraphConst + ArithIntAst
   sem mkDeltaF +=
@@ -2096,6 +2121,7 @@ lang PEvalGraphTest =
   PEvalGraphSeqHigherOrderOp +
   PEvalGraphFileOp + PEvalGraphSys + PEvalGraphTime +
   PEvalGraphRandomNumberGenerator + PEvalGraphConTag + PEvalGraphOpaque +
+  PEvalGraphUnsafeCoerce +
   KeywordMakerOpaque +
 
   BootParser + MExprSym + MExprTypeCheck + MExprPrettyPrint +
@@ -2727,6 +2753,23 @@ with
       }
     ]
   , VRef {ty = tyint_, ref = 1}
+  )
+using eqInstrAndVal else ppInstrAndVal in
+
+utest callEvalF (prepare (strJoin "\n"
+  [ "let x : Int = unsafeCoerce 1 in x"
+  ]))
+with
+  ([], VInt 1)
+using eqInstrAndVal else ppInstrAndVal in
+
+utest callEvalF (prepare (strJoin "\n"
+  [ "let x : Float = unsafeCoerce 1 in x"
+  ]))
+with
+  ( [ IConstCall {const = CUnsafeCoerce (), args = [VInt 1], ty = tyfloat_}
+    ]
+  , VRef {ty = tyfloat_, ref = 0}
   )
 using eqInstrAndVal else ppInstrAndVal in
 
