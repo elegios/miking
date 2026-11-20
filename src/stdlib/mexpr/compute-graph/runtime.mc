@@ -30,10 +30,10 @@ con GraphUpdateEvent : all o. all localState. all return.
   , cont : localState -> Update return -> GraphStep o
   } -> GraphStep o
 
--- This event is only emitted if its registered with an IEventCUD. The
--- `event` will be the same as the most recent corresponding create or
--- update event; _not_ whatever would have been computed in the
--- current graph update.
+-- This event is only emitted if its registered with an IEvent with
+-- `hasDelete = true`. The `event` will be the same as the most recent
+-- corresponding create or update event; _not_ whatever would have
+-- been computed in the current graph update.
 con GraphDeleteEvent : all o. all localState. all return.
   { event : GraphEvent localState return
   , prevReturn : return
@@ -42,14 +42,13 @@ con GraphDeleteEvent : all o. all localState. all return.
   } -> GraphStep o
 
 
--- === Finishing an update, starting a new one, and deleting all events ===
+-- === Finishing an update, and starting a new one ===
 
-type GraphDoneRec o =
+con GraphDone : all o.
   { result : o
   , updated : Bool
   , startUpdate : () -> GraphStep o
   } -> GraphStep o
-con GraphDone : all o. GraphDoneRec o -> GraphStep o
 
 
 -- === Semi-internal types ===
@@ -70,3 +69,5 @@ con GraphDone : all o. GraphDoneRec o -> GraphStep o
 -- used to facilitate updates between blocks in the graph.
 type BackAndForth a b
 con BAF : all a. all b. (BackAndForth b a -> b) -> BackAndForth a b
+let callBAF : all a. all b. BackAndForth a b -> BackAndForth b a -> b
+  = lam f. match f with BAF f in f
