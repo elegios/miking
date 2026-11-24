@@ -26,90 +26,6 @@
 -- not sure if the current implementation makes use of that
 
 
--- NOTE(2026-11-24): Analysis of the generated code, based on
--- `./test-runner.mc` output for `./example.mc` and for programs of
--- nested `let c = event ... in if c then <...> else false` (depth =
--- number of nested `if`s).
---
--- # Efficiency
---
--- * Code size is linear in the nesting depth of `IMatch`es whose arms
---   contain events, since such a match is emitted once, as a function
---   (see `ComputeGraphCompileIMatch`). When the arms were emitted
---   inline in `create` and in the rematch, depth 0 to 4 gave 1, 4, 13,
---   40, 121 `GraphCreateEvent`s for 1 to 5 events. Inside the
---   enclosing block, the call to the arm's `update` still appears
---   twice, once for each outcome of the chunk's check.
--- * Join points: `ssaFinalize` emits them as let-bound lambdas called
---   in tail position. With the OCaml backend (currently without
---   flambda) a tail call to a let-bound function is a direct jump, so
---   the "goto" argument mostly holds. The caveats are:
---   * Most joins have free variables, so each allocates a closure when
---     its `let` is reached, whether or not it is jumped to.
---   * Without flambda, pure forwarders (`armK` calling `join`,
---     `joinN` calling `joinM`) aren't inlined, so each one costs an
---     extra closure and jump.
---   * `armK`, and joins reached from inside an event's `cont`, escape
---     into closures handed to the runtime, so they are real closures
---     regardless.
---   * OCaml only guarantees tail calls when the arguments fit in
---     registers (about 10 on amd64), so joins with more live variables
---     become ordinary calls. The stack can't grow without bound,
---     since control returns to the runtime at every event.
---   Lambda lifting the joins that don't escape (passing free variables
---   as parameters) would make them allocation-free.
--- * The per-update cost is dominated by the protocol rather than the
---   jumps. Every live event is visited on every update (with
---   `updated = false` when nothing changed), and each visit allocates
---   the `GraphUpdateEvent`, its `cont`, and a `BAF` with its closure.
---   Chunk skipping works as intended: pure instructions only rerun
---   when one of their sources changed.
--- * The bitset code contains trivial operations (`srli x 0`,
---   `slli 1 0`, `ori 0 x`, `andi x (negi 2)`), but they're cheap.
---
--- # Readability
---
--- For reference, the `./example.mc` output was 438 lines with a
--- maximum indentation of 118 before the `IMatch` change above, and is
--- 223 lines after it. Of the 438 lines, 60 were `let a = b in` copies
--- and 16 were join/`armK` definitions.
---
--- Small changes, roughly ordered by win per effort:
--- * Copy propagation of `let a = b in` (from `ssaSetPar` after fresh
---   lambda parameters in `mkCont`, `armK`, and event `cont`s), and
---   inlining joins that just forward to another join. This could go
---   in `ssaFinalize` (binding parameters directly with the ssa name)
---   or in a post-pass. It removes about 15% of the lines and much of
---   the `_n` suffix noise.
--- * Role-based names tied to the `VRef`, e.g., `localState_r2`,
---   `event_r2`, `new_r2` rather than `x`, `x1`, `xNew`. Also distinct
---   names for the live set (which sources changed) and the bitset of
---   changed returns in `BAF` continuations; both are `changed` today.
--- * Constant-folding in the bitset helpers (shift by 0, or with 0,
---   literal 0/1 bits folded into the mask), so that, e.g.,
---   `ori (andi c (negi 2)) (slli 0 0)` becomes `andi c -2`.
--- * Skipping the `match t with _ in` emitted for a final wildcard
---   arm.
---
--- Larger changes:
--- * Carrying source names (`let` binders, parameters) from
---   `./peval.mc` to `VRef`s, giving `c1_3` rather than `r2_1`. This is
---   probably the biggest win for relating output to source.
--- * Propagating `Info` from the source through `PEGInstr`s into the
---   generated terms (currently everything is `NoInfo` and
---   `tyunknown_`), so that type errors and crashes in generated code
---   point at the source.
--- * Printing the chunk structure and the live-set slot assignment
---   (`linRegAllocAssignments`) as a side table in debug output. Bit
---   indices are register-allocated and reused, so `andi changed16 1`
---   can't be understood without knowing which source owns slot 0 at
---   that point. This is likely the biggest debuggability win for bugs
---   in the update logic.
--- * Lambda lifting non-escaping joins into a flat `recursive let`.
---   This reduces nesting depth (the main readability problem besides
---   duplication) and removes the closure allocations above, at the
---   cost of long parameter lists.
-
 include "basic-types.mc"
 include "bool.mc"
 include "seq.mc"
@@ -135,7 +51,7 @@ include "mexpr/ssa-block.mc"
 
 lang GraphEventInstruction = PEvalGraph + PEvalGraphRecord
   syn PEGInstr +=
-  | IEvent {localStateTy : Type, returnTy : Type, event : PEGVal, hasDelete : Bool}
+  | IEvent {localStateTy : Type, returnTy : Type, event : PEGVal, id : PEGVal, hasDelete : Bool}
 
   sem pegInstrReferences first +=
   | IEvent x -> pegValReferences first (setEmpty subi) x.event
@@ -149,16 +65,19 @@ end
 
 lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLang
   syn BlockComplexity =
-  | BCNoEvent
-  | BCEventNoDelete
-  | BCEvent
+  | BCCreate
+  | BCCreateUpdate
+  | BCCreateUpdateDelete
 
   type CGCEnv =
     { names :
+      -- TODO(ai): ensure all types and constructors defined in `./runtime.mc` are represented here
       { tyConUpdate : Name
       , conUpdate : Name
       , conKeep : Name
       , tyConGraphEvent : Name
+      , tyConEventID : Name
+      , conEIDEmpty : Name
       , tyConGraphStep : Name
       , conCreateEvent : Name
       , conUpdateEvent : Name
@@ -178,9 +97,9 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
 
   sem _bcRank : BlockComplexity -> Int
   sem _bcRank =
-  | BCNoEvent _ -> 0
-  | BCEventNoDelete _ -> 1
-  | BCEvent _ -> 2
+  | BCCreate _ -> 0
+  | BCCreateUpdate _ -> 1
+  | BCCreateUpdateDelete _ -> 2
 
   sem bcMax : BlockComplexity -> BlockComplexity -> BlockComplexity
   sem bcMax a = | b -> if lti (_bcRank a) (_bcRank b) then b else a
@@ -191,13 +110,13 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
   sem pegInstrComplexity blocks = | instr ->
     sfold_PEGInstr_PEGInstr
       (lam acc. lam instr. bcMax acc (pegInstrComplexity blocks instr))
-      (BCNoEvent ())
+      (BCCreate ())
       instr
 
   sem pegInstrsComplexity : Map Name BlockComplexity -> [PEGInstr] -> BlockComplexity
   sem pegInstrsComplexity blocks = | instrs ->
     foldl (lam acc. lam instr. bcMax acc (pegInstrComplexity blocks instr))
-      (BCNoEvent ())
+      (BCCreate ())
       instrs
 
   -- Computes `blockComplexity` for every block in a fully forced
@@ -216,7 +135,7 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
       if mapEq (lam a. lam b. eqi (_bcRank a) (_bcRank b)) next complexity
       then complexity
       else work next in
-    work (mapMap (lam. BCNoEvent ()) blocks)
+    work (mapMap (lam. BCCreate ()) blocks)
 
 
   -- === Collection phase, grouping all instructions ===
@@ -272,7 +191,8 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
           }
       else lam st. lam v.
         {st with dependencies = mapInsert v chunkKey st.dependencies} in
-    { foldl addDefined st defined
+    let st2 = foldl addDefined st defined in
+    { st2
       with nextVRef = addi st.nextVRef (length defined)
     , chunks = mapInsertWith mergeChunk chunkKey chunk st.chunks
     }
@@ -756,10 +676,10 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
   -- Compiles a block to a function taking a continuation followed by
   -- the block's parameters. Depending on the block's complexity, the
   -- continuation is given:
-  -- * `BCNoEvent`: the returned values.
-  -- * `BCEventNoDelete`: `update` (see `BECreateUpdate`) followed by
+  -- * `BCCreate`: the returned values.
+  -- * `BCCreateUpdate`: `update` (see `BECreateUpdate`) followed by
   --   the returned values.
-  -- * `BCEvent`: `delete` and `update` (see `BECreateUpdateDelete`)
+  -- * `BCCreateUpdateDelete`: `delete` and `update` (see `BECreateUpdateDelete`)
   --   followed by the returned values.
   sem compileBlock : CGCEnv -> PEGBlock -> DeclLetRecord
   sem compileBlock env = | block ->
@@ -768,11 +688,11 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
     let callK = lam args. appSeq_ (nvar_ k) args in
     let mkReturn =
       switch mapLookup block.name env.blockComplexity
-      case Some (BCNoEvent _) then
+      case Some (BCCreate _) then
         BECreate (lam x. callK (map nvar_ x.ret))
-      case Some (BCEventNoDelete _) then
+      case Some (BCCreateUpdate _) then
         BECreateUpdate (lam x. callK (cons x.update (map nvar_ x.ret)))
-      case Some (BCEvent _) then
+      case Some (BCCreateUpdateDelete _) then
         BECreateUpdateDelete (lam x. callK (concat [x.delete, x.update] (map nvar_ x.ret)))
       case None _ then
         error (concat "Compiler error: missing complexity for block " (nameGetStr block.name))
@@ -808,7 +728,7 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
   -- scope. Crashes if the function involves events.
   sem _genPureFunArg : CGCEnv -> CGCChunkState -> VRef -> PEGFunArg -> Expr
   sem _genPureFunArg env st first = | fArg ->
-    match pegInstrComplexity env.blockComplexity fArg.instr with BCNoEvent _ then
+    match pegInstrComplexity env.blockComplexity fArg.instr with BCCreate _ then
       let sub =
         { st with refToName = mapFilterWithKey (lam v. lam. lti v first) st.refToName
         , create = ssaEmpty ()
@@ -846,7 +766,7 @@ end
 
 lang ComputeGraphCompileIEvent = ComputeGraphCompile + GraphEventInstruction
   sem pegInstrComplexity blocks += | IEvent x ->
-    if x.hasDelete then BCEvent () else BCEventNoDelete ()
+    if x.hasDelete then BCCreateUpdateDelete () else BCCreateUpdate ()
 
   sem genInstr env st += | {firstDef = vref, instr = IEvent x} ->
     match _refToName st vref with (st, resName) in
@@ -943,7 +863,7 @@ lang ComputeGraphCompileIMatch = ComputeGraphCompile + PEvalGraphMatch
   sem genInstr env st += | {firstDef = firstDef, instr = instr & IMatch x} ->
     let complexity = pegInstrComplexity env.blockComplexity instr in
     let hasUpdate = gti (_bcRank complexity) 0 in
-    let hasDelete = match complexity with BCEvent _ then true else false in
+    let hasDelete = match complexity with BCCreateUpdateDelete _ then true else false in
     let retCount = pegInstrRetCount instr in
     let width = env.bitSetWidth in
     let targetDeps = optionGetOr (setEmpty subi) (mapLookup x.target st.dependencies) in
@@ -991,9 +911,9 @@ lang ComputeGraphCompileIMatch = ComputeGraphCompile + PEvalGraphMatch
     let mkReturn = lam armK.
       let callK = lam args. appSeq_ (nvar_ armK) args in
       switch complexity
-      case BCNoEvent _ then BECreate (lam r. callK (map nvar_ r.ret))
-      case BCEventNoDelete _ then BECreateUpdate (lam r. callK (cons r.update (map nvar_ r.ret)))
-      case BCEvent _ then BECreateUpdateDelete (lam r. callK (concat [r.delete, r.update] (map nvar_ r.ret)))
+      case BCCreate _ then BECreate (lam r. callK (map nvar_ r.ret))
+      case BCCreateUpdate _ then BECreateUpdate (lam r. callK (cons r.update (map nvar_ r.ret)))
+      case BCCreateUpdateDelete _ then BECreateUpdateDelete (lam r. callK (concat [r.delete, r.update] (map nvar_ r.ret)))
       end in
     let genArm = lam arm. lam split.
       match arm with (pat, instrs, vals) in
@@ -1116,7 +1036,7 @@ end
 
 lang ComputeGraphCompileIBlockCall = ComputeGraphCompile + PEvalGraphLam
   sem pegInstrComplexity blocks += | IBlockCall x ->
-    optionGetOr (BCNoEvent ()) (mapLookup x.block blocks)
+    optionGetOr (BCCreate ()) (mapLookup x.block blocks)
 
   -- The called block is a function produced by `compileBlock`, whose
   -- continuation gets the returned values (preceded by `delete` and
@@ -1156,7 +1076,7 @@ lang ComputeGraphCompileIBlockCall = ComputeGraphCompile + PEvalGraphLam
     let bindRets = lam rets. lam extra. ssaSetPar (mapFromSeq nameCmp
       (concat (zipWith (lam n. lam d. (n, d.val rets)) defNames defs) extra)) in
 
-    match complexity with BCNoEvent _ then
+    match complexity with BCCreate _ then
       let callBlock = ssaCallCC (lam resume.
         let rets = mkRets () in
         call (nulams_ rets (resume (bindRets rets [])))) in
@@ -1164,7 +1084,7 @@ lang ComputeGraphCompileIBlockCall = ComputeGraphCompile + PEvalGraphLam
       _addUpdate st (lazyPure callBlock)
     else
 
-    let hasDelete = match complexity with BCEvent _ then true else false in
+    let hasDelete = match complexity with BCCreateUpdateDelete _ then true else false in
     match _getChanged env x.args st with (st, argsChanged) in
     match _setChanged env (setOfSeq subi (map (lam d. d.vref) defs)) st with (st, mkLive) in
     let updateName = nameSym "update" in
@@ -1438,7 +1358,7 @@ let addBlock = mkBlock (nameSym "add") [tyint_, tyint_]
     }
   ]
   [2] in
-let addEnv = {env with blockComplexity = mapFromSeq nameCmp [(addBlock.name, BCNoEvent ())]} in
+let addEnv = {env with blockComplexity = mapFromSeq nameCmp [(addBlock.name, BCCreate ())]} in
 let addFn = (compileBlock addEnv addBlock).body in
 utest eval (evalCtxEmpty ()) (appSeq_ addFn [ulam_ "x" (var_ "x"), int_ 2, int_ 3])
 with int_ 5 using eqExpr in
@@ -1467,7 +1387,7 @@ let opaqueBlock =
       }
     ]
     [2] in
-let opaqueEnv = {env with blockComplexity = mapFromSeq nameCmp [(opaqueBlock.name, BCNoEvent ())]} in
+let opaqueEnv = {env with blockComplexity = mapFromSeq nameCmp [(opaqueBlock.name, BCCreate ())]} in
 let opaqueFn = (compileBlock opaqueEnv opaqueBlock).body in
 utest eval (evalCtxEmpty ()) (appSeq_ opaqueFn [ulam_ "x" (var_ "x"), int_ 2, int_ 3])
 with int_ 7 using eqExpr in
@@ -1481,7 +1401,7 @@ let eventBlock = mkBlock (nameSym "event") [tyunknown_]
     }
   ]
   [1] in
-let eventEnv = {env with blockComplexity = mapFromSeq nameCmp [(eventBlock.name, BCEventNoDelete ())]} in
+let eventEnv = {env with blockComplexity = mapFromSeq nameCmp [(eventBlock.name, BCCreateUpdate ())]} in
 utest nameEq (compileBlock eventEnv eventBlock).ident eventBlock.name with true in
 
 -- A match on a pair `p0` without events, where the first arm binds
@@ -1507,7 +1427,7 @@ let matchBlock =
       }
     ]
     [2] in
-let matchEnv = {env with blockComplexity = mapFromSeq nameCmp [(matchBlock.name, BCNoEvent ())]} in
+let matchEnv = {env with blockComplexity = mapFromSeq nameCmp [(matchBlock.name, BCCreate ())]} in
 let matchFn = (compileBlock matchEnv matchBlock).body in
 let runMatch = lam a. lam b. lam c.
   eval (evalCtxEmpty ())
@@ -1533,7 +1453,7 @@ let eventMatchBlock = mkBlock (nameSym "eventMatch") [tyint_]
     }
   ]
   [1] in
-let eventMatchEnv = {env with blockComplexity = mapFromSeq nameCmp [(eventMatchBlock.name, BCEvent ())]} in
+let eventMatchEnv = {env with blockComplexity = mapFromSeq nameCmp [(eventMatchBlock.name, BCCreateUpdateDelete ())]} in
 utest nameEq (compileBlock eventMatchEnv eventMatchBlock).ident eventMatchBlock.name with true in
 
 -- === Running generated code ===
@@ -1579,7 +1499,7 @@ recursive let drive = lam log. lam answers. lam v.
 -- args, answers)`, or `("delete", _, _, answers)`.
 let runBlock = lam env. lam block. lam steps.
   let hasDelete =
-    match mapLookup block.name env.blockComplexity with Some (BCEvent _)
+    match mapLookup block.name env.blockComplexity with Some (BCCreateUpdateDelete _)
     then true else false in
   let fn = (compileBlock env block).body in
   let retCount = length block.toRet in
@@ -1673,7 +1593,7 @@ let eventNoDeleteMatchBlock = mkBlock (nameSym "eventNoDeleteMatch") [tyint_]
   ]
   [1] in
 let eventNoDeleteMatchEnv = {env with blockComplexity = mapFromSeq nameCmp
-  [(eventNoDeleteMatchBlock.name, BCEventNoDelete ())]} in
+  [(eventNoDeleteMatchBlock.name, BCCreateUpdate ())]} in
 utest runBlock eventNoDeleteMatchEnv eventNoDeleteMatchBlock
   [ ("create", 0, [0], [int_ 5])
   , ("update", 0, [0], [keep_])
@@ -1728,7 +1648,7 @@ let nestedMatchBlock = mkBlock (nameSym "nestedMatch") [tyint_, tyint_]
     }
   ]
   [2] in
-let nestedMatchEnv = {env with blockComplexity = mapFromSeq nameCmp [(nestedMatchBlock.name, BCEvent ())]} in
+let nestedMatchEnv = {env with blockComplexity = mapFromSeq nameCmp [(nestedMatchBlock.name, BCCreateUpdateDelete ())]} in
 utest runBlock nestedMatchEnv nestedMatchBlock
   [ ("create", 0, [10, 20], [int_ 1, int_ 2])
   , ("update", 0, [10, 20], [keep_, keep_])
@@ -1780,7 +1700,7 @@ let createEventCount = lam depth.
   let paramCount = addi depth 1 in
   let block = mkBlock (nameSym "nested") (make paramCount tyint_)
     [mkMatch 0 paramCount] [paramCount] in
-  let env = {env with blockComplexity = mapFromSeq nameCmp [(block.name, BCEvent ())]} in
+  let env = {env with blockComplexity = mapFromSeq nameCmp [(block.name, BCCreateUpdateDelete ())]} in
   recursive let count = lam acc. lam tm.
     let acc = match tm with TmConApp {ident = c}
       then if nameEq c env.names.conCreateEvent then addi acc 1 else acc
