@@ -84,6 +84,7 @@ include "type-check.mc"
 include "type.mc"
 include "eval.mc"
 include "free-vars.mc"
+include "pprint.mc"
 
 
 -- Marker type to signify that parameters of this type will have free
@@ -904,8 +905,202 @@ lang SSABlockLang = LazySubstitute + MExprFreeNames + LazyFreeNames
     foldl app (TmVar {ident = joinName, ty = fty, info = info, frozen = false}) args
 end
 
+-- A deep embedding of `SSABlock`s, i.e., a form without functions
+-- (`ssaCallCC`'s `construct`) that can be walked and printed before
+-- being finalized.
+lang SSADeepEmbedding = SSABlockLang + PrettyPrint
+  syn SSAAst =
+  -- `ssaFinalize` of `block`, falling through to `fall`
+  | SSAAstFinalize {block : SSABlock, fall : Expr}
+  -- A call to the continuation of the closest enclosing
+  -- `SCallCCEmbedded`, running `block` first
+  | SSAAstResume {info : Info, block : SSABlock}
 
-lang SSABlockTest = SSABlockLang + MExprSym + MExprTypeCheck + MExprEval end
+  -- An `ssaCallCC` whose `construct` has been called, with every call
+  -- to the continuation replaced by `TmSSA (SSAAstResume _)`
+  syn SSAStmt +=
+  | SCallCCEmbedded {info : Info, expr : Expr}
+
+  syn Expr +=
+  | TmSSA SSAAst
+
+  sem infoTm +=
+  | TmSSA (SSAAstFinalize x) -> infoTm x.fall
+  | TmSSA (SSAAstResume x) -> x.info
+
+  sem tyTm +=
+  | TmSSA (SSAAstFinalize x) -> tyTm x.fall
+  | TmSSA (SSAAstResume _) -> tyunknown_
+
+  sem smapAccumL_Expr_Expr f acc +=
+  | TmSSA (SSAAstFinalize x) ->
+    match ssaSmapAccumLBlockExpr f acc x.block with (acc, block) in
+    match f acc x.fall with (acc, fall) in
+    (acc, TmSSA (SSAAstFinalize {block = block, fall = fall}))
+  | TmSSA (SSAAstResume x) ->
+    match ssaSmapAccumLBlockExpr f acc x.block with (acc, block) in
+    (acc, TmSSA (SSAAstResume {x with block = block}))
+
+  -- Maps over the `Expr`s in a block, including those in nested blocks
+  sem ssaSmapAccumLBlockExpr : all acc. (acc -> Expr -> (acc, Expr)) -> acc -> SSABlock -> (acc, SSABlock)
+  sem ssaSmapAccumLBlockExpr f acc =
+  | block -> mapAccumL (ssaSmapAccumLStmtExpr f) acc block
+
+  sem ssaSmapAccumLStmtExpr : all acc. (acc -> Expr -> (acc, Expr)) -> acc -> SSAStmt -> (acc, SSAStmt)
+  sem ssaSmapAccumLStmtExpr f acc =
+  | SRun x -> match f acc x with (acc, x) in (acc, SRun x)
+  | SSetPar binds ->
+    match mapMapAccum (lam acc. lam. lam b. match f acc b.1 with (acc, x) in (acc, (b.0, x))) acc binds
+    with (acc, binds) in
+    (acc, SSetPar binds)
+  | SMatch x ->
+    match f acc x.target with (acc, target) in
+    match ssaSmapAccumLBlockExpr f acc x.thn with (acc, thn) in
+    match ssaSmapAccumLBlockExpr f acc x.els with (acc, els) in
+    (acc, SMatch {x with target = target, thn = thn, els = els})
+  | SLoop x ->
+    match ssaSmapAccumLBlockExpr f acc x.body with (acc, body) in
+    (acc, SLoop {x with body = body})
+  | SBlock x ->
+    match ssaSmapAccumLBlockExpr f acc x.body with (acc, body) in
+    (acc, SBlock {x with body = body})
+  | SReturn x -> match f acc x.value with (acc, value) in (acc, SReturn {x with value = value})
+  | SCallCCEmbedded x -> match f acc x.expr with (acc, expr) in (acc, SCallCCEmbedded {x with expr = expr})
+  | stmt -> (acc, stmt)
+
+  -- Can be used instead of `ssaFinalize` to produce walkable AST
+  -- nodes instead of doing the actual transformations:
+  --   ssaFinalize opts block fall
+  --   == ssaFinalizeEmbedded opts (ssaDeepEmbedding block fall)
+  sem ssaDeepEmbedding : SSABlock -> SSAExpr -> SSAAst
+  sem ssaDeepEmbedding block =
+  | fall -> SSAAstFinalize {block = ssaEmbedBlock block, fall = fall}
+
+  sem ssaEmbedBlock : SSABlock -> SSABlock
+  sem ssaEmbedBlock =
+  | block -> map ssaEmbedStmt block
+
+  sem ssaEmbedStmt : SSAStmt -> SSAStmt
+  sem ssaEmbedStmt =
+  | SMatch x -> SMatch {x with thn = ssaEmbedBlock x.thn, els = ssaEmbedBlock x.els}
+  | SLoop x -> SLoop {x with body = ssaEmbedBlock x.body}
+  | SBlock x -> SBlock {x with body = ssaEmbedBlock x.body}
+  | SCallCC x ->
+    let resume = lam block. TmSSA (SSAAstResume {info = x.info, block = ssaEmbedBlock block}) in
+    SCallCCEmbedded {info = x.info, expr = x.construct resume}
+  | stmt -> stmt
+
+  sem ssaFinalizeEmbedded : SSAFinalizeOpts -> SSAAst -> Expr
+  sem ssaFinalizeEmbedded opts =
+  | SSAAstFinalize x ->
+    let elim = ssaEliminateEmbedded opts in
+    -- Nested blocks are finalized first, including those in blocks
+    -- passed to continuations
+    let block = (ssaSmapAccumLBlockExpr (lam. lam e. ((), elim e)) () x.block).1 in
+    ssaFinalize opts (ssaUnembedBlock opts block) (elim x.fall)
+  | SSAAstResume x ->
+    errorSingle [x.info] "A continuation from an embedded `ssaCallCC` was used outside its expression."
+
+  -- Finalizes every `TmSSA (SSAAstFinalize _)` in an expression
+  sem ssaEliminateEmbedded : SSAFinalizeOpts -> Expr -> Expr
+  sem ssaEliminateEmbedded opts =
+  | TmSSA (ast & SSAAstFinalize _) -> ssaFinalizeEmbedded opts ast
+  | tm & TmLazy _ -> tm
+  | tm -> smap_Expr_Expr (ssaEliminateEmbedded opts) tm
+
+  -- Turns each `SCallCCEmbedded` back into an `SCallCC`
+  sem ssaUnembedBlock : SSAFinalizeOpts -> SSABlock -> SSABlock
+  sem ssaUnembedBlock opts =
+  | block -> map (ssaUnembedStmt opts) block
+
+  sem ssaUnembedStmt : SSAFinalizeOpts -> SSAStmt -> SSAStmt
+  sem ssaUnembedStmt opts =
+  | SMatch x -> SMatch {x with thn = ssaUnembedBlock opts x.thn, els = ssaUnembedBlock opts x.els}
+  | SLoop x -> SLoop {x with body = ssaUnembedBlock opts x.body}
+  | SBlock x -> SBlock {x with body = ssaUnembedBlock opts x.body}
+  | SCallCCEmbedded x ->
+    let construct = lam resume.
+      recursive let work = lam tm.
+        switch tm
+        case TmSSA (SSAAstResume r) then resume (ssaUnembedBlock opts r.block)
+        case TmLazy _ then tm
+        case _ then smap_Expr_Expr work tm
+        end in
+      work x.expr in
+    SCallCC {info = x.info, construct = construct}
+  | stmt -> stmt
+
+  -- === Pretty printing ===
+
+  sem isAtomic +=
+  | TmSSA _ -> false
+
+  sem pprintCode indent env +=
+  | TmSSA ast -> pprintSSAAst indent env ast
+
+  sem pprintSSAAst : Int -> PprintEnv -> SSAAst -> (PprintEnv, String)
+  sem pprintSSAAst indent env =
+  | SSAAstFinalize x ->
+    match pprintSSABlock indent env x.block with (env, block) in
+    match pprintCode (pprintIncr indent) env x.fall with (env, fall) in
+    (env, join ["ssa ", block, " fall ", fall])
+  | SSAAstResume x ->
+    match pprintSSABlock indent env x.block with (env, block) in
+    (env, concat "resume " block)
+
+  -- A block in braces, one statement per line
+  sem pprintSSABlock : Int -> PprintEnv -> SSABlock -> (PprintEnv, String)
+  sem pprintSSABlock indent env =
+  | [] -> (env, "{}")
+  | block ->
+    let ii = pprintIncr indent in
+    match mapAccumL (pprintSSAStmt ii) env block with (env, stmts) in
+    (env, join ["{", pprintNewline ii, strJoin (pprintNewline ii) stmts, pprintNewline indent, "}"])
+
+  sem pprintSSALabel : Symbol -> String
+  sem pprintSSALabel =
+  | label -> concat "l" (int2string (sym2hash label))
+
+  sem pprintSSAStmt : Int -> PprintEnv -> SSAStmt -> (PprintEnv, String)
+  sem pprintSSAStmt indent env =
+  | SRun x ->
+    match pprintCode (pprintIncr indent) env x with (env, x) in
+    (env, concat "run " x)
+  | SSetPar binds ->
+    let ii = pprintIncr indent in
+    let bind = lam env. lam b.
+      match pprintVarName env b.0 with (env, n) in
+      match pprintCode ii env (b.1).1 with (env, x) in
+      (env, join [n, " = ", x]) in
+    match mapAccumL bind env (mapBindings binds) with (env, binds) in
+    (env, concat "set " (strJoin (concat (pprintNewline ii) "and ") binds))
+  | SMatch x ->
+    let ii = pprintIncr indent in
+    match pprintCode ii env x.target with (env, target) in
+    match getPatStringCode ii env x.pat with (env, pat) in
+    match pprintSSABlock indent env x.thn with (env, thn) in
+    match pprintSSABlock indent env x.els with (env, els) in
+    (env, join ["match ", target, " with ", pat, " then ", thn, " else ", els])
+  | SLoop x ->
+    match pprintSSABlock indent env x.body with (env, body) in
+    (env, concat "loop " body)
+  | SBlock x ->
+    match pprintSSABlock indent env x.body with (env, body) in
+    (env, join ["block ", pprintSSALabel x.label, " ", body])
+  | SEscape x -> (env, concat "escape " (pprintSSALabel x.label))
+  | SReturn x ->
+    match pprintCode (pprintIncr indent) env x.value with (env, value) in
+    (env, concat "return " value)
+  | SNever _ -> (env, "never")
+  | SCallCC _ -> (env, "callcc <construct>")
+  | SCallCCInst _ -> (env, "callcc <instantiated>")
+  | SCallCCEmbedded x ->
+    match pprintCode (pprintIncr indent) env x.expr with (env, expr) in
+    (env, concat "callcc " expr)
+end
+
+
+lang SSABlockTest = SSABlockLang + SSADeepEmbedding + MExprSym + MExprTypeCheck + MExprEval + MExprPrettyPrint end
 
 mexpr
 
@@ -940,8 +1135,12 @@ let evalInt : Expr -> Int = lam tm.
 let evalClosed : Expr -> Int = lam tm.
   let tm = typeCheck (symbolize tm) in
   evalInt (eval (evalCtxEmpty ()) tm) in
+-- Also checks that going through `ssaDeepEmbedding` gives the same
+-- result
 let run : SSABlock -> Expr -> Int = lam block. lam fall.
-  evalClosed (ssaFinalize checked block fall) in
+  let res = evalClosed (ssaFinalize checked block fall) in
+  utest evalClosed (ssaFinalizeEmbedded checked (ssaDeepEmbedding block fall)) with res in
+  res in
 let unifications : SSABlock -> Expr -> Int = lam block. lam fall.
   match unifyCounter () with (opts, count) in
   ssaFinalize opts block fall;
@@ -1193,6 +1392,52 @@ utest run
     ])
   (nvar_ i)
 with 3 in
+
+-- Embedded blocks nested in a block passed to a continuation are
+-- finalized as well
+utest evalClosed (ssaFinalizeEmbedded checked (ssaDeepEmbedding
+  (ssaCallCC (lam continue.
+    continue (ssaSet x (TmSSA (ssaDeepEmbedding (ssaSet y (int_ 3)) (nvar_ y))))))
+  (nvar_ x)))
+with 3 in
+
+-- Printing an embedded block (block labels are printed using their
+-- symbol, so the expected output uses the actual label)
+let embedded = ssaDeepEmbedding
+  (ssaSeq
+    [ ssaSet x (int_ 1)
+    , ssaSetPar (mapFromSeq nameCmp [(x, nvar_ y), (y, nvar_ x)])
+    , ssaBlock (lam brk. ssaLoop (ssaSeq
+      [ ssaMatch (nvar_ x) (pint_ 3) brk (ssaRun (nvar_ y))
+      , ssaCallCC (lam continue. addi_ (int_ 1) (continue (ssaSet x (int_ 2))))
+      ]))
+    , ssaReturn (nvar_ x)
+    ])
+  unit_ in
+let label =
+  match embedded with SSAAstFinalize {block = [_, _, SBlock {label = label}] ++ _}
+  then pprintSSALabel label else error "Unexpected embedding" in
+utest expr2str (TmSSA embedded) with strJoin "\n"
+  [ "ssa {"
+  , "  set x = 1"
+  , "  set x = y"
+  , "    and y = x"
+  , concat "  block " (concat label " {")
+  , "    loop {"
+  , "      match x with 3 then {"
+  , concat "        escape " label
+  , "      } else {"
+  , "        run y"
+  , "      }"
+  , "      callcc addi 1 (resume {"
+  , "             set x = 2"
+  , "           })"
+  , "    }"
+  , "  }"
+  , "  return x"
+  , "} fall {}"
+  ]
+using eqString else lam l. lam. concat "\n" l in
 
 -- With real unification variables, every join parameter gets a known
 -- type

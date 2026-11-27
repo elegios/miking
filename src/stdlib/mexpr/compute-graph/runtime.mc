@@ -12,60 +12,106 @@ con Keep : all a. () -> Update a
 
 lang GraphRuntime
   -- An event that will be processed by an outside runner
-  syn GraphEvent localState return
+  syn GraphEvent localState return =
 end
 
 
 -- === The core ==
 
+-- Laws:
+-- 1. `add a (add b c)` == `add (add a b) c` (for both `M` and `U`)
+-- 2. `add a zero` == `add zero a` == `a` (for both `M` and `U`)
+-- 3. `addM a b` == `addM b a`
+-- 4. `updateMU a (swapM a b)` == `b`
+-- 5. `updateMU m zeroU` == `m`
+-- 6. `addM (updateMU a u) b` == `updateMU (addM a b) u` (*)
+-- 7. `updateMU (updateMU m u1) u2` == `updateMU m (addU u1 u2)` (*)
+--
+-- (*) Note that `updateMU` may be partial, in which case the marked
+-- laws are to be read left to right: if the left-hand side is defined
+-- then it must be equal to the right-hand side.
+--
+-- Additional notes and consequences:
+-- * Roughly speaking, `m` is a commutative cancellative monoid, and
+--   `u` is a monoid acting (partially) upon `m`.
+-- * `swapM` can be used for general insertion (`swapM zeroM a`) and
+--   deletion (`swapM a zeroM`).
+-- * The symmetrical version of 6 follows from 3 and 6.
+-- * `addM` cannot be, e.g., set union, but multi-set union works, as
+--   does set union if all sets combined are disjoint by construction
+--   (e.g., sets of unique ids). Intuitively this is because a set
+--   forgets how many times a subset has been unioned in, but `swapM`
+--   must be able to remove just _one_ of them.
+-- * `addU` will often be commutative in practice, though it need not
+--   be in general: updates to the same part generally do not commute,
+--   while if `updateMU a ua` and `updateMU b ub` are both defined,
+--   then `updateMU (addM a b) (addU ua ub)` and `updateMU (addM a b)
+--   (addU ub ua)` both equal `addM (updateMU a ua) (updateMU b ub)`
+--   (by 3, 6, and 7).
+type GraphStructure m u =
+  { addM : m -> m -> m
+  , zeroM : m
+  , addU : u -> u -> u
+  , zeroU : u
+  , swapM : m -> m -> u
+  , updateMU : m -> u -> m
+  }
+
 -- A recomputable graph that eventually produces a value of type `o`,
--- with an extra output of type `w`, which should be an abelian
--- group. A complete graph will have type that can be generalized to
--- `all w. {add : w -> w -> w, sub : w -> w -> w} -> GraphStep w o`,
--- for some particular `o`.
-type GraphStep w o
+-- where sub-graphs are identified by `m`, which can be updated as the
+-- graph is updated via values `u`. Generated graphs are generally
+-- polymorphic in `m` and `u`, but have a fixed `o` based on the
+-- return of the original code.
+--
+-- In particular, a generated graph will be typeable as:
+-- all m. all u. GraphStructure m u -> GraphStep m u o
+type GraphStep m u o
 
--- The initial occurrence of an event. `w` will persist until the next
--- time the event is updated, `return` will be passed into the graph
+-- The initial occurrence of an event. `m` is the initial marker for
+-- this part of the graph, and `return` will be passed into the graph
 -- as the return value of this event.
-con GraphCreateEvent : all w. all o. all localState. all return.
-  { event : GraphEvent localState return
-  , cont : w -> localState -> return -> GraphStep w o
-  } -> GraphStep w o
-
+con GraphCreateEvent : all m. all u. all o. all localState. all return.
+  { event : use GraphRuntime in GraphEvent localState return
+  , cont : m -> localState -> return -> GraphStep m u o
+  } -> GraphStep m u o
 
 -- An update of an event, along with the reason it is being updated;
 -- at least one of `eventUpdated` and `targeted` will be `true` each
 -- time a `GraphUpdateEvent` is emitted.  The `prevReturn` and
 -- `localState` fields are remembered from the most recent
--- corresponding `GraphCreateEvent` or `GraphUpdateEvent`. `w` will
--- persist until the next update.
-con GraphUpdateEvent : all w. all o. all localState. all return.
-  { event : GraphEvent localState return
+-- corresponding `GraphCreateEvent` or `GraphUpdateEvent`.
+--
+-- Note that `updateMU prevMarker u` must be defined for the `u`
+-- passed to `cont`.
+con GraphUpdateEvent : all m. all u. all o. all localState. all return.
+  { event : use GraphRuntime in GraphEvent localState return
   , prevReturn : return
-  , prevW : w
+  , prevMarker : m
   , localState : localState
   , eventUpdated : Bool
   , targeted : Bool
-  , cont : w -> localState -> Update return -> GraphStep w o
-  } -> GraphStep w o
+  , cont : u -> localState -> Update return -> GraphStep m u o
+  } -> GraphStep m u o
 
 -- A delete of an event that has disappeared from the graph, typically
 -- because some layer above it picked a different `match` arm.
-con GraphDeleteEvent : all w. all o. all localState. all return.
-  { event : GraphEvent localState return
+con GraphDeleteEvent : all m. all u. all o. all localState. all return.
+  { event : use GraphRuntime in GraphEvent localState return
   , prevReturn : return
   , localState : localState
-  , cont : () -> GraphStep w o
-  } -> GraphStep w o
+  , cont : () -> GraphStep m u o
+  } -> GraphStep m u o
 
 -- Emitted when the entire graph has finished updating.
-con GraphDone : all w. all o.
+con GraphDone : all m. all u. all o.
   { result : o
-  , updated : Bool
-  , w : w
-  , startUpdate : (w -> Bool) -> GraphStep w o
-  }
+  , resultUpdated : Bool
+  , newMarker : m
+  , markerUpdate : u
+  -- The supplied function (call it `p`) must satisfy:
+  -- `p (addM a b)` == `orb (p a) (p b)`
+  , startUpdate : (m -> Bool) -> GraphStep m u o
+  } -> GraphStep m u o
 
 
 -- === Semi-internal types ===
@@ -88,3 +134,124 @@ type BackAndForth a b
 con BAF : all a. all b. (BackAndForth b a -> b) -> BackAndForth a b
 let callBAF : all a. all b. BackAndForth a b -> BackAndForth b a -> b
   = lam f. match f with BAF f in f
+
+
+
+/- === Thoughts on an alternate API ===
+
+A version of the API above without GADTs or existential types. An
+event is a constructor of a `syn` with a single type parameter `k`,
+holding the rest of the graph as a continuation of type `k`, so each
+kind of event can ask its own question and receive its own kind of
+answer. `localState` and `return` never reach the runner: the code
+that depends on them is supplied by the model, as the functions of a
+`GraphEventImpl`, and runs on the graph side. `GraphStructure`,
+`BackAndForth`, and `GraphDone` are unchanged.
+
+```
+lang GraphRuntime
+  syn GraphEvent k =
+end
+
+type GraphStep m u o
+
+-- The runner answers the event, then supplies the initial marker.
+con GraphCreateEvent : all m. all u. all o.
+  { event : use GraphRuntime in GraphEvent (m -> GraphStep m u o)
+  } -> GraphStep m u o
+
+-- At least one of `eventUpdated` and `targeted` is `true`, and
+-- `updateMU prevMarker u` must be defined for the `u` supplied after
+-- answering the event.
+con GraphUpdateEvent : all m. all u. all o.
+  { event : use GraphRuntime in GraphEvent (u -> GraphStep m u o)
+  , prevMarker : m
+  , eventUpdated : Bool
+  , targeted : Bool
+  } -> GraphStep m u o
+
+con GraphDeleteEvent : all m. all u. all o.
+  { event : use GraphRuntime in GraphEvent (GraphStep m u o)
+  } -> GraphStep m u o
+
+-- What the model passes to `event`. Each function gets the rest of
+-- the graph as `k`; `update` and `delete` also get the `localState`
+-- and `return` of the previous occurrence (`update` is called on the
+-- new `GraphEventImpl`).
+type GraphEventImpl localState return =
+  { create : all k. (localState -> return -> k) -> use GraphRuntime in GraphEvent k
+  , update : all k. localState -> return -> (localState -> Update return -> k)
+           -> use GraphRuntime in GraphEvent k
+  , delete : all k. localState -> return -> k -> use GraphRuntime in GraphEvent k
+  }
+
+let event : all localState. all return. GraphEventImpl localState return -> return
+```
+
+== Example use, before, event construction and runner update ==
+
+```
+type Dist a
+con Beta : all a. (WithTyEq a Float Float, Float) -> Dist a
+
+lang ExampleEvents = GraphRuntime
+  syn GraphEvent localState return +=
+  | Assume (WithTyEq localState Float (Dist return))
+end
+
+-- In the model, with `distSample : all a. Dist a -> a` and
+-- `distLogObserve : all a. a -> Dist a -> Float` matching on `Dist`:
+let x = event (Assume (withTyEq (Beta (withTyEq 1.0, 1.0)))) in
+```
+
+```
+-- In the runner, inside `use ExampleEvents in`
+case GraphUpdateEvent x then
+  match x.event with Assume d then
+    let eq = tyEqUnpackEq d in
+    let dist = tyEqUnpackVal d in
+    if or x.eventUpdated (ltf (uniformSample ()) resampleProb) then
+      let v = distSample dist in
+      drive (x.cont gs.zeroU (coerce (tyEqFlip eq) (distLogObserve v dist)) (Update v))
+    else drive (x.cont gs.zeroU x.localState (Keep ()))
+  else -- other events
+```
+
+== Example use, after ==
+
+```
+type Dist a = {sample : () -> a, logObserve : a -> Float}
+let beta : Float -> Float -> Dist Float = lam a. lam b.
+  {sample = lam. betaSample a b, logObserve = betaLogPdf a b}
+
+lang ExampleEvents = GraphRuntime
+  syn GraphEvent k +=
+  | AssumeCreate k
+  -- The runner answers `true` to draw a new sample
+  | AssumeUpdate (Bool -> k)
+  | AssumeDelete k
+end
+
+-- The local state is the log-density of the current sample.
+let assume : all a. Dist a -> GraphEventImpl Float a = lam d.
+  let draw = lam. let v = d.sample () in (d.logObserve v, v) in
+  { create = lam k. match draw () with (s, v) in AssumeCreate (k s v)
+  , update = lam s. lam. lam k. AssumeUpdate (lam redraw.
+      if redraw then match draw () with (s, v) in k s (Update v)
+      else k s (Keep ()))
+  , delete = lam. lam. lam k. AssumeDelete k
+  }
+
+-- In the model:
+let x = event (assume (beta 1.0 1.0)) in
+```
+
+```
+-- In the runner, inside `use ExampleEvents in`
+case GraphUpdateEvent x then
+  match x.event with AssumeUpdate k then
+    let redraw = or x.eventUpdated (ltf (uniformSample ()) resampleProb) in
+    drive (k redraw gs.zeroU)
+  else -- other events
+```
+-/

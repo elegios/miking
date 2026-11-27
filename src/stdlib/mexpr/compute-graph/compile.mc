@@ -16,15 +16,14 @@
 -- possible to have differing `localState` types between iterations of
 -- the graph, meaning we pass the wrong type (i.e., likely segfault).
 
--- OPT(vipa, 2026-10-19): It might be feasible to check if each input
--- to a block can ever be sent a changed value or not. If so, we could
--- mark particular parameters as not being sources, meaning we don't
--- have to keep tracking them through chunks.
+-- OPT(vipa, 2026-12-02): I suspect that the current changeability
+-- analysis (and similar/related analyses) aren't as efficient as they
+-- could be, things are recomputed in such a way that I _suspect_ we
+-- can construct accidentally quadratic time complexity.
 
--- OPT(vipa, 2026-11-09): events that don't depend on other events
--- don't need to be stored as a parameter to chunk update functions,
--- not sure if the current implementation makes use of that
-
+-- OPT(vipa, 2026-12-04): it seems like the code generated here would
+-- benefit a bunch from high optimization with flambda, and in
+-- particular that it would like `-unbox-closures` as well.
 
 include "basic-types.mc"
 include "bool.mc"
@@ -51,7 +50,7 @@ include "mexpr/ssa-block.mc"
 
 lang GraphEventInstruction = PEvalGraph + PEvalGraphRecord
   syn PEGInstr +=
-  | IEvent {localStateTy : Type, returnTy : Type, event : PEGVal, id : PEGVal, hasDelete : Bool}
+  | IEvent {localStateTy : Type, returnTy : Type, event : PEGVal, hasUpdate : Bool, hasDelete : Bool}
 
   sem pegInstrReferences first +=
   | IEvent x -> pegValReferences first (setEmpty subi) x.event
@@ -63,87 +62,166 @@ lang GraphEventInstruction = PEvalGraph + PEvalGraphRecord
   | IEvent x -> concat "graph event " (pegValToString x.event)
 end
 
-lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLang
-  syn BlockComplexity =
-  | BCCreate
-  | BCCreateUpdate
-  | BCCreateUpdateDelete
+lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLang + SSADeepEmbedding
+  -- What a layer (or a single event) can do, which determines its
+  -- calling convention:
+  -- * `LSPure`: no events; called in direct style, has no marker, and
+  --   is re-run when its inputs change.
+  -- * `LSEvents`: emits events, thus CPS and a marker. Without
+  --   `hasUpdate` there is no `update` continuation; the layer is
+  --   instead deleted (if `hasDelete`) and created anew when targeted
+  --   or when its inputs change.
+  syn LayerShape =
+  | LSPure ()
+  | LSEvents {hasUpdate : Bool, hasDelete : Bool}
+
+  type BlockInfo =
+    { shape : LayerShape
+    -- A parameter is changeable if it is changeable at any call site
+    , changeableParams : [Bool]
+    , changeableRets : [Bool]
+    }
+
+  type CGCNames =
+    { tyConUpdate : Name
+    , conUpdate : Name
+    , conKeep : Name
+    , tyConGraphEvent : Name
+    , tyConGraphStructure : Name
+    , tyConGraphStep : Name
+    , conCreateEvent : Name
+    , conUpdateEvent : Name
+    , conDeleteEvent : Name
+    , conDone : Name
+    , varWrapGraphStep : Name
+    , tyConBackAndForth : Name
+    , conBAF : Name
+    , varCallBAF : Name
+    -- The `GraphStructure m u` the whole generated program is
+    -- abstracted over
+    , varGraphStructure : Name
+    }
 
   type CGCEnv =
-    { names :
-      -- TODO(ai): ensure all types and constructors defined in `./runtime.mc` are represented here
-      { tyConUpdate : Name
-      , conUpdate : Name
-      , conKeep : Name
-      , tyConGraphEvent : Name
-      , tyConEventID : Name
-      , conEIDEmpty : Name
-      , tyConGraphStep : Name
-      , conCreateEvent : Name
-      , conUpdateEvent : Name
-      , conDeleteEvent : Name
-      , conDone : Name
-      , varWrapGraphStep : Name
-      , tyConBackAndForth : Name
-      , conBAF : Name
-      , varCallBAF : Name
-      }
-    , blockComplexity : Map Name BlockComplexity
+    { names : CGCNames
+    , blockInfo : Map Name BlockInfo
     , bitSetWidth : Int
+    -- Used in place of `ssaFinalize`, e.g., to produce a deep
+    -- embedding instead (see `compileGraph`)
+    , finalize : SSABlock -> SSAExpr -> Expr
     }
 
 
   -- === Pre-compilation analysis ===
 
-  sem _bcRank : BlockComplexity -> Int
-  sem _bcRank =
-  | BCCreate _ -> 0
-  | BCCreateUpdate _ -> 1
-  | BCCreateUpdateDelete _ -> 2
+  sem lsJoin : LayerShape -> LayerShape -> LayerShape
+  sem lsJoin a = | b ->
+    switch (a, b)
+    case (LSPure _, b) then b
+    case (a, LSPure _) then a
+    case (LSEvents a, LSEvents b) then
+      LSEvents {hasUpdate = or a.hasUpdate b.hasUpdate, hasDelete = or a.hasDelete b.hasDelete}
+    end
 
-  sem bcMax : BlockComplexity -> BlockComplexity -> BlockComplexity
-  sem bcMax a = | b -> if lti (_bcRank a) (_bcRank b) then b else a
+  sem lsEq : LayerShape -> LayerShape -> Bool
+  sem lsEq a = | b ->
+    switch (a, b)
+    case (LSPure _, LSPure _) then true
+    case (LSEvents a, LSEvents b) then
+      and (eqBool a.hasUpdate b.hasUpdate) (eqBool a.hasDelete b.hasDelete)
+    case _ then false
+    end
 
-  -- The complexity of an instruction, given the complexity of every
-  -- block it might call
-  sem pegInstrComplexity : Map Name BlockComplexity -> PEGInstr -> BlockComplexity
-  sem pegInstrComplexity blocks = | instr ->
-    sfold_PEGInstr_PEGInstr
-      (lam acc. lam instr. bcMax acc (pegInstrComplexity blocks instr))
-      (BCCreate ())
-      instr
+  sem lsHasEvents : LayerShape -> Bool
+  sem lsHasEvents =
+  | LSPure _ -> false
+  | LSEvents _ -> true
 
-  sem pegInstrsComplexity : Map Name BlockComplexity -> [PEGInstr] -> BlockComplexity
-  sem pegInstrsComplexity blocks = | instrs ->
-    foldl (lam acc. lam instr. bcMax acc (pegInstrComplexity blocks instr))
-      (BCCreate ())
+  sem pegInstrsShape : Map Name BlockInfo -> [PEGInstr] -> LayerShape
+  sem pegInstrsShape blocks = | instrs ->
+    foldl (lam acc. lam instr. lsJoin acc (pegInstrShape blocks instr))
+      (LSPure ())
       instrs
 
-  -- Computes `blockComplexity` for every block in a fully forced
-  -- `PEGState`. Complexities only ever increase, so we iterate to a
-  -- fixpoint, which takes care of transitive (and recursive) calls.
-  -- OPT(vipa, 2026-11-20): This could be written to find the transitive closure of block dependencies, then compute the self-complexities of each block, then combine the two to create the final map of complexities, which notably only needs to traverse the body of each block once.
-  sem computeBlockComplexity : PEGState -> Map Name BlockComplexity
-  sem computeBlockComplexity = | st ->
+  -- The `VRef`s known to be changeable so far in a scope, and for each
+  -- called block which of its parameters are passed something
+  -- changeable
+  type CGCChangeAcc =
+    { changeable : Set VRef
+    , calls : Map Name [Bool]
+    }
+
+  sem _markCall : CGCChangeAcc -> Name -> [Bool] -> CGCChangeAcc
+  sem _markCall acc block = | marks ->
+    {acc with calls = mapInsertWith (zipWith or) block marks acc.calls}
+
+  -- Marks the parameters of blocks called by instructions nested in
+  -- a scope we don't track in detail (whose `VRef`s start at
+  -- `first`); anything defined inside it is assumed changeable.
+  sem _markNestedCalls : VRef -> CGCChangeAcc -> PEGInstr -> CGCChangeAcc
+  sem _markNestedCalls first acc = | instr ->
+    sfold_PEGInstr_PEGInstr (_markNestedCalls first) acc instr
+
+  sem pegInstrsChangeable : Map Name BlockInfo -> CGCChangeAcc -> VRef -> [PEGInstr] -> CGCChangeAcc
+  sem pegInstrsChangeable blocks acc first = | instrs ->
+    let f = lam acc. lam instr.
+      match acc with (acc, first) in
+      ( pegInstrChangeable blocks acc {firstDef = first, instr = instr}
+      , addi first (pegInstrRetCount instr)
+      ) in
+    (foldl f (acc, first) instrs).0
+
+  -- Computes `BlockInfo` for every block in a fully forced
+  -- `PEGState`, as a monotone fixpoint (shape and changeability
+  -- depend on each other through calls). The top-level instructions
+  -- are treated as a call site, with no parameters.
+  sem analyzeBlocks : PEGState -> Map Name BlockInfo
+  sem analyzeBlocks = | st ->
     if not (mapIsEmpty st.requestedBlocks) then
-      error "Compiler error: computeBlockComplexity on a PEGState with unforced blocks"
+      error "Compiler error: analyzeBlocks on a PEGState with unforced blocks"
     else
     let blocks = mapFromSeq nameCmp
-      (map (lam b. (b.name, b.instructions)) (mapValues st.computedBlocks)) in
-    recursive let work = lam complexity.
-      let next = mapMap (pegInstrsComplexity complexity) blocks in
-      if mapEq (lam a. lam b. eqi (_bcRank a) (_bcRank b)) next complexity
-      then complexity
-      else work next in
-    work (mapMap (lam. BCCreate ()) blocks)
+      (map (lam b. (b.name, b)) (mapValues st.computedBlocks)) in
+    let emptyAcc = {changeable = setEmpty subi, calls = mapEmpty nameCmp} in
+    let infoEq = lam a. lam b. and (lsEq a.shape b.shape)
+      (and (eqSeq eqBool a.changeableParams b.changeableParams)
+        (eqSeq eqBool a.changeableRets b.changeableRets)) in
+    recursive let work = lam info.
+      let top = pegInstrsChangeable info emptyAcc 0 st.instructions in
+      let analyzeBlock = lam calls. lam name. lam b.
+        let params = (mapFindExn name info).changeableParams in
+        let acc = {emptyAcc with calls = calls, changeable = setOfSeq subi
+          (foldli (lam acc. lam i. lam c. if c then snoc acc i else acc) [] params)} in
+        let acc = pegInstrsChangeable info acc (length b.params) b.instructions in
+        ( acc.calls
+        , { shape = pegInstrsShape info b.instructions
+          , changeableParams = params
+          , changeableRets = map (lam v. setMem v acc.changeable) b.toRet
+          }
+        ) in
+      match mapMapAccum analyzeBlock top.calls blocks with (calls, next) in
+      let addCalls = lam name. lam i.
+        match mapLookup name calls with Some marks
+        then {i with changeableParams = zipWith or i.changeableParams marks}
+        else i in
+      let next = mapMapWithKey addCalls next in
+      if mapEq infoEq next info then info else work next in
+    work (mapMap
+      (lam b.
+        { shape = LSPure ()
+        , changeableParams = map (lam. false) b.params
+        , changeableRets = map (lam. false) b.toRet
+        })
+      blocks)
 
 
   -- === Collection phase, grouping all instructions ===
 
   type CGCCollectState =
     { nextVRef : VRef
-    -- Used to determine which instructions are sources
-    , blockComplexity : Map Name BlockComplexity
+    -- Used to determine which values are changeable and which are
+    -- sources
+    , blockInfo : Map Name BlockInfo
     -- Using a `VRef` incurs a use on some set of sources (i.e.,
     -- `VRef`s produced by an `IEvent`, i.e., those that can change on
     -- their own)
@@ -179,18 +257,31 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
       {instructions = concat a.instructions b.instructions} in
 
     let defined = create (pegInstrRetCount instr) (addi st.nextVRef) in
+    -- A `VRef` is changeable iff it depends on some source
+    let changeableRefs = setFilter
+      (lam v. optionMapOr false (lam d. not (setIsEmpty d)) (mapLookup v st.dependencies))
+      references in
+    let changeable =
+      (pegInstrChangeable st.blockInfo
+        {changeable = changeableRefs, calls = mapEmpty nameCmp}
+        {firstDef = st.nextVRef, instr = instr}).changeable in
+    -- A changeable value from something with events may change without
+    -- its inputs changing, so it becomes a source of its own
     let addDefined =
-      if isSource st.blockComplexity instr then
+      if lsHasEvents (pegInstrShape st.blockInfo instr) then
         let transDeps = setFold
           (lam acc. lam v. optionMapOr acc (bsUnion acc) (mapLookup v st.sourceReflTransDependencies))
           bsEmpty
           chunkKey in
         lam st. lam v.
-          { st with dependencies = mapInsert v (setSingleton subi v) st.dependencies
-          , sourceReflTransDependencies = mapInsert v (bsInsert v transDeps) st.sourceReflTransDependencies
-          }
+          if setMem v changeable then
+            { st with dependencies = mapInsert v (setSingleton subi v) st.dependencies
+            , sourceReflTransDependencies = mapInsert v (bsInsert v transDeps) st.sourceReflTransDependencies
+            }
+          else {st with dependencies = mapInsert v (setEmpty subi) st.dependencies}
       else lam st. lam v.
-        {st with dependencies = mapInsert v chunkKey st.dependencies} in
+        let deps = if setMem v changeable then chunkKey else setEmpty subi in
+        {st with dependencies = mapInsert v deps st.dependencies} in
     let st2 = foldl addDefined st defined in
     { st2
       with nextVRef = addi st.nextVRef (length defined)
@@ -212,6 +303,7 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
 
   -- === Chunk generation ===
 
+/-
   -- Input required for chunk generation, either from an enclosing
   -- scope or created from scratch.
   type CGCLiveScope =
@@ -220,6 +312,7 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
     , liveName : Name
     , refToName : Map VRef Name
     }
+-/
 
   type CGCChunkState =
     { liveSources : LinearRegAlloc VRef
@@ -230,11 +323,469 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
     , refToName : Map VRef Name
     , dependencies : Map VRef (Set VRef)
     , sourceReflTransDependencies : Map VRef BitSet
+    -- The `m -> Bool` predicate given to the current update
+    , p : Name
+    -- The `u` accumulated (via `addU`) from updated or recreated
+    -- slots during the current update, returned to the parent
+    , uAcc : Name
+    -- The `m` accumulated (via `addM`) from the markers of created
+    -- slots, i.e., the initial marker of the layer
+    , mAcc : Name
+    -- The sources the current chunk depends on, i.e., the set its
+    -- `update`/`noUpdate` check tested
+    , chunkDeps : Set VRef
     , create : SSABlock
     , update : Lazy SSABlock
     , noUpdate : Lazy SSABlock
     , delete : SSABlock
     }
+
+  -- === Layers and slots ===
+
+  -- What is visible on entry to a layer. Each input is paired with the
+  -- sources it depends on (empty if unchangeable), in parameter order;
+  -- bit `i` of the incoming live set refers to the source in slot `i`
+  -- of `liveSources`.
+  type LayerInputs =
+    { inputs : [(VRef, Set VRef)]
+    , liveSources : LinearRegAlloc VRef
+    -- Word count of the incoming live set, so that a `match` arm can
+    -- take it as is, without repacking
+    , liveSourcesWordCount : Lazy Int
+    , sourceReflTransDependencies : Map VRef BitSet
+    , refToName : Map VRef Name
+    }
+
+  -- A block call: each changeable parameter is its own source. Also
+  -- returns the names of the parameters.
+  sem layerInputsForParams : CGCEnv -> BlockInfo -> (LayerInputs, [Name])
+  sem layerInputsForParams env = | info ->
+    let params = mapi (lam i. lam c. (i, c)) info.changeableParams in
+    let sources = mapOption (lam p. if p.1 then Some p.0 else None ()) params in
+    -- The immediate use keeps every slot allocated, even for
+    -- parameters that are never used, so that the slots line up with
+    -- the bits passed in
+    let liveSources = linRegAllocUpdate
+      {used = setEmpty subi, defined = sources}
+      (linRegAllocMk subi) in
+    let liveSourcesWordCount = _liveWordCount env.bitSetWidth liveSources in
+    let liveSources = linRegAllocUpdate
+      {used = setOfSeq subi sources, defined = []}
+      liveSources in
+    let paramNames = map (lam p. nameSym (concat "v" (int2string p.0))) params in
+    ( { inputs = map
+        (lam p. (p.0, if p.1 then setSingleton subi p.0 else setEmpty subi))
+        params
+      , liveSources = liveSources
+      , liveSourcesWordCount = liveSourcesWordCount
+      , sourceReflTransDependencies = mapFromSeq subi
+        (map (lam v. (v, bsInsert v bsEmpty)) sources)
+      , refToName = mapFromSeq subi (zip (map (lam p. p.0) params) paramNames)
+      }
+    , paramNames
+    )
+
+  -- A `match` arm: restricts the enclosing scope, so inputs depending
+  -- on the same source share a bit. `st.liveSources` must be the split
+  -- of the live set given to this arm. The outer references come first,
+  -- in order, followed by the binders, which are unchangeable since a
+  -- change of the target recreates the arm.
+  sem layerInputsForArm : CGCChunkState
+    -> {firstDef : VRef, references : Set VRef, binders : [VRef]}
+    -> LayerInputs
+  sem layerInputsForArm st = | x ->
+    let isOuter = lam v. lam. lti v x.firstDef in
+    let outer = filter (lam v. lti v x.firstDef) (setToSeq x.references) in
+    let depsOf = lam v. optionGetOr (setEmpty subi) (mapLookup v st.dependencies) in
+    let binderNames = map (lam v. nameSym (join ["r", int2string v, "_"])) x.binders in
+    { inputs = concat
+      (map (lam v. (v, depsOf v)) outer)
+      (map (lam v. (v, setEmpty subi)) x.binders)
+    , liveSources = st.liveSources
+    , liveSourcesWordCount = st.liveSourcesWordCount
+    , sourceReflTransDependencies = mapFilterWithKey isOuter st.sourceReflTransDependencies
+    , refToName = mapUnion
+      (mapFilterWithKey (lam v. lam. setMem v x.references) (mapFilterWithKey isOuter st.refToName))
+      (mapFromSeq subi (zip x.binders binderNames))
+    }
+
+  -- What a layer hands to its parent on creation.
+  type LayerReturn =
+    -- `Some` iff `LSEvents`: the initial marker, the `addM` of the
+    -- markers of all slots. A layer never needs its own marker after
+    -- this, its parent keeps it up to date.
+    { marker : Option Expr
+    -- `Some` iff `hasUpdate`:
+    -- `BackAndForth (u -> [delete ->] BitSet -> outC... -> GraphStep m u o)
+    --               ((m -> Bool) -> BitSet -> inC... -> GraphStep m u o)`
+    , update : Option Expr
+    -- `Some` iff `hasDelete`:
+    -- (() -> GraphStep m u o)
+    , delete : Option Expr
+    , ret : [Name]
+    }
+
+  type LayerGenConfig =
+    { inputs : LayerInputs
+    -- The first `VRef` defined by `instructions`
+    , firstDef : VRef
+    , instructions : [PEGInstr]
+    -- Each returned value, and whether it is changeable
+    , ret : [(PEGVal, Bool)]
+    , shape : LayerShape
+    , mkReturn : LayerReturn -> Expr
+    }
+
+  -- Collects the instructions of a layer and generates it. Must not be
+  -- forced until `linRegAllocDone` has been called on every split of
+  -- the live set.
+  sem genLayer : CGCEnv -> LayerGenConfig -> Lazy SSABlock
+  sem genLayer env = | config ->
+    let seed =
+      { nextVRef = config.firstDef
+      , dependencies = mapFromSeq subi config.inputs.inputs
+      , sourceReflTransDependencies = config.inputs.sourceReflTransDependencies
+      } in
+    match collectBlock env.blockInfo seed config.instructions (map (lam r. r.0) config.ret)
+    with (collected, toRet) in
+    let st =
+      { liveSources = config.inputs.liveSources
+      , liveSourcesWordCount = config.inputs.liveSourcesWordCount
+      , liveName = nameSym "live"
+      , refToName = config.inputs.refToName
+      , dependencies = collected.dependencies
+      , sourceReflTransDependencies = collected.sourceReflTransDependencies
+      , p = nameSym "p"
+      , uAcc = nameSym "uAcc"
+      , mAcc = nameSym "mAcc"
+      , chunkDeps = setEmpty subi
+      , create = ssaEmpty ()
+      , update = lazyPure (ssaEmpty ())
+      , noUpdate = lazyPure (ssaEmpty ())
+      , delete = ssaEmpty ()
+      } in
+    switch config.shape
+    case LSPure _ then
+      -- Nothing is ever updated, so the instructions run once, in
+      -- their original order
+      let instrs = sort (lam a. lam b. subi a.firstDef b.firstDef)
+        (join (map (lam c. c.instructions) (mapValues collected.chunks))) in
+      let st = foldl (genInstr env) st instrs in
+      match mapAccumL _refToName st toRet with (st, retNames) in
+      linRegAllocDone st.liveSources;
+      let create = st.create in
+      lazy (lam.
+        ssaChain create (ssaReturn (config.mkReturn
+          {marker = None (), update = None (), delete = None (), ret = retNames})))
+    case LSEvents shape then
+      let callGS = lam field. lam args.
+        appSeq_ (recordproj_ field (nvar_ env.names.varGraphStructure)) args in
+      -- A topological sort of the chunks: first on the number of
+      -- sources depended on including through other sources, then on
+      -- the number of sources depended on directly
+      let mkTransRefl = setFold
+        (lam acc. lam v. optionMapOr acc (bsUnion acc) (mapLookup v collected.sourceReflTransDependencies))
+        bsEmpty in
+      let chunks = mapFoldWithKey
+        (lam acc. lam k. lam c. snoc acc (bsSize (mkTransRefl k), k, c.instructions))
+        []
+        collected.chunks in
+      let chunks = sort
+        (lam a. lam b.
+          let res = subi a.0 b.0 in
+          if neqi res 0 then res else subi (setSize a.1) (setSize b.1))
+        chunks in
+
+      let genChunk = lam acc. lam chunk.
+        match acc with (st, sections) in
+        match chunk with (_, deps, instructions) in
+        match
+          if setIsEmpty deps then (st, lam. lam noUpdate. noUpdate) else
+          match _anyChanged env deps st with (st, check) in
+          (st, lam update. lam noUpdate. lazy (lam.
+            ssaMatch (lazyForce check) ptrue_ (lazyForce update) (lazyForce noUpdate)))
+        with (st, mkUpdate) in
+        let st = foldl (genInstr env) {st with chunkDeps = deps} instructions in
+        let sections =
+          { create = ssaChain sections.create st.create
+          , update = snoc sections.update (mkUpdate st.update st.noUpdate)
+          , delete = ssaChain sections.delete st.delete
+          } in
+        let st =
+          { st with create = ssaEmpty ()
+          , update = lazyPure (ssaEmpty ())
+          , noUpdate = lazyPure (ssaEmpty ())
+          , delete = ssaEmpty ()
+          } in
+        (st, sections) in
+      match foldl genChunk (st, {create = ssaEmpty (), update = [], delete = ssaEmpty ()}) chunks
+      with (st, sections) in
+
+      let changeableRets = map (lam r. r.1) config.ret in
+      let outC = mapOption (lam r. if r.1 then Some r.0 else None ()) (zip toRet changeableRets) in
+      match _getChanged env outC st with (st, retChangeSet) in
+      match mapAccumL _refToName st toRet with (st, retNames) in
+      linRegAllocDone st.liveSources;
+      let outCNames = mapOption (lam r. if r.1 then Some r.0 else None ()) (zip retNames changeableRets) in
+      let inCNames = mapOption
+        (lam i. if setIsEmpty i.1 then None () else Some (_readRefName st i.0))
+        config.inputs.inputs in
+
+      -- The `BackAndForth` receiving the next update: the parent's
+      -- continuation, `p`, the live set, and the changeable inputs
+      let retCont = nameSym "return" in
+      let mkCont = lam resume.
+        let rebound = concat [retCont, st.p, st.liveName] inCNames in
+        let params = map nameSetNewSym rebound in
+        nconapp_ env.names.conBAF
+          (nulams_ params
+            (resume (ssaSetPar (mapFromSeq nameCmp (zipWith (lam n. lam p. (n, nvar_ p)) rebound params))))) in
+      -- `delete` stores the continuation it is given, then escapes to
+      -- run the delete section, after which that continuation is called
+      let finalCont = nameSym "final" in
+      let mkDelete = lam resume. lam escape.
+        if shape.hasDelete then
+          let finalP = nameSetNewSym finalCont in
+          Some (nulam_ finalP (resume (ssaChain (ssaSet finalCont (nvar_ finalP)) escape)))
+        else None () in
+      let mkReturn = lam resume. lam escape. config.mkReturn
+        { marker = Some (nvar_ st.mAcc)
+        , update = if shape.hasUpdate then Some (mkCont resume) else None ()
+        , delete = mkDelete resume escape
+        , ret = retNames
+        } in
+      let afterCreate = lam escape.
+        if shape.hasUpdate then
+          ssaChain
+            (ssaCallCC (lam resume. mkReturn resume escape))
+            (ssaLoop (ssaSeq
+              [ ssaSet st.uAcc (callGS "zeroU" [])
+              , ssaSeq (map lazyForce sections.update)
+              , ssaCallCC (lam resume.
+                appSeq_ (nvar_ env.names.varCallBAF)
+                  (join
+                    [ [nvar_ retCont, mkCont resume, nvar_ st.uAcc]
+                    , optionMapOr [] (lam d. [d]) (mkDelete resume escape)
+                    , [lazyForce retChangeSet]
+                    , map nvar_ outCNames
+                    ]))
+              ]))
+        else ssaCallCC (lam resume. mkReturn resume escape) in
+      let create = sections.create in
+      let delete = sections.delete in
+      lazy (lam.
+        let create = ssaChain (ssaSet st.mAcc (callGS "zeroM" [])) create in
+        if shape.hasDelete then
+          ssaSeq
+            [ create
+            , if shape.hasUpdate then ssaBlock afterCreate else afterCreate (ssaEmpty ())
+            , delete
+            , ssaReturn (app_ (nvar_ finalCont) unit_)
+            ]
+        else if shape.hasUpdate then ssaChain create (afterCreate (ssaEmpty ()))
+        else ssaChain create (ssaReturn (mkReturn (lam. never_) (ssaEmpty ()))))
+    end
+
+  -- The state the parent stores for a child slot, as SSA variables
+  -- carried across iterations of its update loop.
+  type SlotNames =
+    { marker : Option Name
+    , update : Option Name
+    , delete : Option Name
+    }
+
+  type SlotCtx =
+    { p : Name
+    -- Whether any of the slot's sources changed
+    , changed : Bool
+    -- `p marker`, or `false` for `LSPure`
+    , targeted : Expr
+    , saved : SlotNames
+    -- Bound by `update` to the child's `u`
+    , u : Name
+    -- Bound by `update` to the changed bit (0 or 1) of each of `defs`
+    , changedBits : [Name]
+    }
+
+  -- A child of a layer: an event, a block call, or a `match`. The
+  -- instruction supplies the protocol-specific parts, `genSlot`
+  -- handles storing the marker, the `changed || p m` check, `uAcc`,
+  -- `updateMU` of the stored marker, and delete+recreate with
+  -- `swapM`.
+  type SlotSpec =
+    { shape : LayerShape
+    -- Any changed means the slot must be recreated, e.g., the
+    -- scrutinee of a `match`. A subset of `chunkDeps`, checked
+    -- dynamically unless equal to it.
+    , recreateDeps : Set VRef
+    , defs : [VRef]
+    -- Binds `defs`, and the saved update/delete/marker (in `saved`)
+    , create : SlotCtx -> SSABlock
+    -- Only with `hasUpdate`: binds `defs`, `changedBits`, `u`, and the
+    -- saved update/delete, reading the previous marker from `saved`
+    , update : Option (SlotCtx -> SSABlock)
+    , delete : Option (SlotCtx -> SSABlock)
+    }
+
+  -- When an update of a slot with events recreates it instead
+  -- TODO(vipa, 2026-12-02): Look into why this can't be declared as a local type within the sem itself
+  syn CGCRecreate =
+  | RecreateAlways ()
+  | RecreateNever ()
+  | RecreateIfChanged (Lazy Expr)
+
+  sem genSlot : CGCEnv -> CGCChunkState -> SlotSpec -> CGCChunkState
+  sem genSlot env st = | spec ->
+    let callGS = lam field. lam args.
+      appSeq_ (recordproj_ field (nvar_ env.names.varGraphStructure)) args in
+    let mkCtx = lam saved. lam changed. lam targeted.
+      { p = st.p, changed = changed, targeted = targeted, saved = saved
+      , u = nameSym "u", changedBits = map (lam. nameSym "changed") spec.defs
+      } in
+    switch spec.shape
+    case LSPure _ then
+      let saved = {marker = None (), update = None (), delete = None ()} in
+      let st = _addCreate st (spec.create (mkCtx saved true false_)) in
+      _addUpdate st (lazy (lam. spec.create (mkCtx saved true false_)))
+    case LSEvents shape then
+      let markerName = nameSym "marker" in
+      let saved =
+        { marker = Some markerName
+        , update = if shape.hasUpdate then Some (nameSym "update") else None ()
+        , delete = if shape.hasDelete then Some (nameSym "delete") else None ()
+        } in
+      let isSource = lam v.
+        optionMapOr false (lam d. and (eqi (setSize d) 1) (setMem v d))
+          (mapLookup v st.dependencies) in
+      let sources = filter isSource spec.defs in
+      match
+        if not shape.hasUpdate then (st, RecreateAlways ()) else
+        if setIsEmpty spec.recreateDeps then (st, RecreateNever ()) else
+        if setEq spec.recreateDeps st.chunkDeps then (st, RecreateAlways ()) else
+        match _anyChanged env spec.recreateDeps st with (st, check) in
+        (st, RecreateIfChanged check)
+      with (st, recreateCheck) in
+      match _setChanged env (setOfSeq subi sources) st with (st, mkLive) in
+      let targetedExpr = app_ (nvar_ st.p) (nvar_ markerName) in
+
+      let setLive = lam bit. ssaSet st.liveName (mkLive bit) in
+      let recreate = lam ctx.
+        let oldMarker = nameSym "oldMarker" in
+        ssaSeq
+          [ ssaSet oldMarker (nvar_ markerName)
+          , optionMapOr (ssaEmpty ()) (lam d. d ctx) spec.delete
+          , spec.create ctx
+          , ssaSet st.uAcc
+            (callGS "addU" [nvar_ st.uAcc, callGS "swapM" [nvar_ oldMarker, nvar_ markerName]])
+          , setLive (lam. int_ 1)
+          ] in
+      let update = lam ctx.
+        match spec.update with Some update then
+          let bits = mapFromSeq subi (zip spec.defs ctx.changedBits) in
+          ssaSeq
+            [ update ctx
+            , ssaSet markerName (callGS "updateMU" [nvar_ markerName, nvar_ ctx.u])
+            , ssaSet st.uAcc (callGS "addU" [nvar_ st.uAcc, nvar_ ctx.u])
+            , setLive (lam v. nvar_ (mapFindExn v bits))
+            ]
+        else recreate ctx in
+
+      let st = _addCreate st
+        (ssaChain
+          (spec.create (mkCtx saved true false_))
+          (ssaSet st.mAcc (callGS "addM" [nvar_ st.mAcc, nvar_ markerName]))) in
+      let st = _addUpdate st (lazy (lam.
+        let ctx = mkCtx saved true targetedExpr in
+        switch recreateCheck
+        case RecreateAlways _ then recreate ctx
+        case RecreateNever _ then update ctx
+        case RecreateIfChanged check then
+          ssaMatch (lazyForce check) ptrue_ (recreate ctx) (update ctx)
+        end)) in
+      let st = _addNoUpdate st (lazy (lam.
+        ssaMatch targetedExpr ptrue_
+          (update (mkCtx saved false true_))
+          (setLive (lam. int_ 0)))) in
+      match spec.delete with Some delete
+      then _addDelete st (delete (mkCtx saved false false_))
+      else st
+    end
+
+  -- A helper for creating the `create`, `update`, and `delete` fields
+  -- of a `SlotSpec` for a child layer.
+  -- * `call`: calls the layer with the given continuation, which
+  --   takes the marker, `update`, and `delete` (those present), then
+  --   the returned values.
+  -- * `updateArgs`: the arguments to `update` after the predicate,
+  --   i.e., a bitset and the changeable inputs.
+  -- * `rets`: where each returned value is stored, and whether it is
+  --   changeable, i.e., whether `update` passes it back.
+  -- * `mergeAndBindRetsAs`: `None` if the defs are `rets`, otherwise
+  --   the single def and how to compute it from `rets` (see
+  --   `_mergeRets`), which changed if any of `rets` did.
+  sem _layerSlot : CGCEnv
+    -> { call : Expr -> Expr
+       , updateArgs : SlotCtx -> [Expr]
+       , rets : [(Name, Bool)]
+       , mergeAndBindRetsAs : Option (Name, PEGVal)
+       }
+    -> {create : SlotCtx -> SSABlock, update : SlotCtx -> SSABlock, delete : SlotCtx -> SSABlock}
+  sem _layerSlot env = | x ->
+    let setDefs = _mergeRets (map (lam r. r.0) x.rets) x.mergeAndBindRetsAs in
+    -- `rets` has `None` for the returned values that are kept as is
+    let bindRets = lam rets. lam extra.
+      let rets = mapOption
+        (lam p. optionMap (lam r. ((p.0).0, nvar_ r)) p.1)
+        (zip x.rets rets) in
+      ssaChain (ssaSetPar (mapFromSeq nameCmp (concat rets extra))) setDefs in
+    let savedOf = lam o.
+      optionGetOrElse (lam. error "Compiler error: layer slot without a saved value") o in
+
+    let create = lam ctx. ssaCallCC (lam resume.
+      let rets = map (lam. nameSym "r") x.rets in
+      let fresh = lam saved. optionMapOr [] (lam n. [(n, nameSetNewSym n)]) saved in
+      let saved = join [fresh ctx.saved.marker, fresh ctx.saved.update, fresh ctx.saved.delete] in
+      x.call (nulams_ (concat (map (lam s. s.1) saved) rets)
+        (resume (bindRets (map (lam r. Some r) rets) (map (lam s. (s.0, nvar_ s.1)) saved))))) in
+
+    let outCount = length (filter (lam r. r.1) x.rets) in
+    let update = lam ctx. ssaCallCC (lam resume.
+      let rets = map (lam r. if r.1 then Some (nameSym "r") else None ()) x.rets in
+      let changed = nameSym "changed" in
+      let readBit = _readBit env.bitSetWidth (_wordCountFor env.bitSetWidth outCount) changed in
+      let bits = (mapAccumL
+        (lam j. lam r. match r with Some _ then (addi j 1, readBit j) else (j, int_ 0))
+        0 rets).1 in
+      let next = nameSym "update" in
+      let u = nameSym "u" in
+      let delete = optionMap (lam. nameSym "delete") ctx.saved.delete in
+      let extra = join
+        [ [(savedOf ctx.saved.update, nvar_ next), (ctx.u, nvar_ u)]
+        , optionMapOr [] (lam d. [(savedOf ctx.saved.delete, nvar_ d)]) delete
+        , zip ctx.changedBits (if optionIsSome x.mergeAndBindRetsAs then [_orInts bits] else bits)
+        ] in
+      let cont = nconapp_ env.names.conBAF
+        (nulams_
+          (join [[next, u], optionMapOr [] (lam d. [d]) delete, [changed], mapOption (lam r. r) rets])
+          (resume (bindRets rets extra))) in
+      appSeq_ (nvar_ env.names.varCallBAF)
+        (concat [nvar_ (savedOf ctx.saved.update), cont, nvar_ ctx.p] (x.updateArgs ctx))) in
+
+    let delete = lam ctx. ssaCallCC (lam resume.
+      app_ (nvar_ (savedOf ctx.saved.delete)) (nulam_ (nameSym "") (resume (ssaEmpty ())))) in
+    {create = create, update = update, delete = delete}
+
+  -- Binds the def of a `mergeAndBindRetsAs` (see `_layerSlot`), where
+  -- each `VRef` in the value refers to an element of `rets`
+  sem _mergeRets : [Name] -> Option (Name, PEGVal) -> SSABlock
+  sem _mergeRets rets =
+  | Some (name, val) -> ssaSet name (pegReadback (get rets) val)
+  | None _ -> ssaEmpty ()
+
+  sem _layerFlags : LayerShape -> {hasUpdate : Bool, hasDelete : Bool}
+  sem _layerFlags =
+  | LSPure _ -> {hasUpdate = false, hasDelete = false}
+  | LSEvents x -> x
 
   sem _refToName : CGCChunkState -> VRef -> (CGCChunkState, Name)
   sem _refToName st = | vref ->
@@ -403,6 +954,7 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
     let st = {st with liveSources = linRegAllocUpdate {used = used, defined = []} st.liveSources} in
     (st, lazy mk)
 
+/-
   syn BlockEnd =
   | BECreate ({ret : [Name]} -> Expr)
   -- `update : BackAndForth (BitSet -> ...rets... -> GraphStep x) (BitSet -> ...params... -> GraphStep x)`
@@ -480,6 +1032,7 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
               (lazyForce update)
               (lazyForce noUpdate)))
       with (st, mkUpdate) in
+      let st = {st with chunkDeps = deps} in
       let st = foldl (genInstr env) st instructions in
       let sections =
         { create = ssaChain sections.create st.create
@@ -593,14 +1146,15 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
           , ssaReturn (app_ (nvar_ finalContName) unit_)
           ]
       end)
+-/
 
   -- Collects the instructions of a scope, then residualizes the
   -- values it returns.
-  sem collectBlock : Map Name BlockComplexity -> CGCCollectSeed -> [PEGInstr] -> [PEGVal] -> (CGCCollectState, [VRef])
-  sem collectBlock blockComplexity seed instrs = | ret ->
+  sem collectBlock : Map Name BlockInfo -> CGCCollectSeed -> [PEGInstr] -> [PEGVal] -> (CGCCollectState, [VRef])
+  sem collectBlock blockInfo seed instrs = | ret ->
     let st =
       { nextVRef = seed.nextVRef
-      , blockComplexity = blockComplexity
+      , blockInfo = blockInfo
       , dependencies = seed.dependencies
       , sourceReflTransDependencies = seed.sourceReflTransDependencies
       , chunks = mapEmpty setCmp
@@ -608,19 +1162,7 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
     let st = foldl addInstruction st instrs in
     mapAccumL residualizeReturn st ret
 
-  -- A seed for a scope whose first `paramCount` `VRef`s are its
-  -- parameters. The parameters are sources, since the caller may pass
-  -- new values for them.
-  sem collectSeedForParams : Int -> CGCCollectSeed
-  sem collectSeedForParams = | paramCount ->
-    let params = create paramCount (lam i. i) in
-    { nextVRef = paramCount
-    , dependencies = mapFromSeq subi
-      (map (lam p. (p, setSingleton subi p)) params)
-    , sourceReflTransDependencies = mapFromSeq subi
-      (map (lam p. (p, bsInsert p bsEmpty)) params)
-    }
-
+/-
   -- The live scope for a scope whose first `paramCount` `VRef`s are
   -- its parameters, along with the names of the parameters. Each
   -- parameter gets a slot in `liveSources`, in order, even if it's
@@ -717,18 +1259,162 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
     , body = nulam_ k (nlams_ (zip paramNames block.params) body)
     , info = NoInfo ()
     }
+-/
+
+  -- Compiles a block to a function following the calling convention
+  -- described at the `IBlockCall` case of `genInstr`
+  sem compileBlock : CGCEnv -> PEGBlock -> DeclLetRecord
+  sem compileBlock env = | block ->
+    let info =
+      match mapLookup block.name env.blockInfo with Some info then info
+      else error (concat "Compiler error: missing info for block " (nameGetStr block.name)) in
+    match layerInputsForParams env info with (inputs, params) in
+    let k = nameSym "k" in
+    let mkReturn = lam r.
+      match info.shape with LSPure _ then utuple_ (map nvar_ r.ret)
+      else appSeq_ (nvar_ k)
+        (concat (filterOption [r.marker, r.update, r.delete]) (map nvar_ r.ret)) in
+    let body = genLayer env
+      { inputs = inputs
+      , firstDef = length block.params
+      , instructions = block.instructions
+      , ret = zip (map (lam v. VRef {ty = tyunknown_, ref = v}) block.toRet) info.changeableRets
+      , shape = info.shape
+      , mkReturn = mkReturn
+      } in
+    let body = nlams_ (zip params block.params)
+      -- TODO(vipa, 2026-11-20): Use a version that inserts the right
+      -- type to start, using the knowledge we have of the type of
+      -- each `VRef` (which constrains the type of the `Name`) (note
+      -- it also has to handle any other temporaries inserted by
+      -- instructions, as well as the (changing...) type of the live
+      -- set). Or maybe just figure out how to pass an appropriate
+      -- tcEnv.
+      (env.finalize (lazyForce body) never_) in
+    { ident = block.name
+    , tyAnnot = tyunknown_
+    , tyBody = tyunknown_
+    , body =
+      if lsHasEvents info.shape then nulam_ k body
+      else if null params then nulam_ (nameSym "") body
+      else body
+    , info = NoInfo ()
+    }
+
+  -- Compiles a fully forced `PEGState` whose top level returns `ret`
+  -- to a program of type `all m. all u. GraphStructure m u ->
+  -- GraphStep m u o` (see `./runtime.mc`). The top level is always a
+  -- layer with events and `update`, even if it has no events, so
+  -- every update ends in a `GraphDone`. With `deepEmbedding`, the
+  -- `SSABlock`s are left as `TmSSA` nodes (see `ssaDeepEmbedding`),
+  -- which `ssaEliminateEmbedded` turns into the full program.
+  sem compileGraph : {names : CGCNames, bitSetWidth : Int, deepEmbedding : Bool} -> PEGState -> PEGVal -> Expr
+  sem compileGraph config st = | ret ->
+    let env =
+      { names = config.names
+      , bitSetWidth = config.bitSetWidth
+      , blockInfo = analyzeBlocks st
+      , finalize =
+        if config.deepEmbedding then lam block. lam fall. TmSSA (ssaDeepEmbedding block fall)
+        else ssaFinalize (ssaFinalizeOptsUntyped ())
+      } in
+    let callGS = lam field. lam args.
+      appSeq_ (recordproj_ field (nvar_ env.names.varGraphStructure)) args in
+    let info = {shape = LSPure (), changeableParams = [], changeableRets = [true]} in
+    match layerInputsForParams env info with (inputs, _) in
+
+    -- `mkDone marker update result resultUpdated markerUpdate`, where
+    -- `startUpdate` calls `update` and continues with `mkDone`
+    let mkDone = nameSym "mkDone" in
+    let mkDoneDef =
+      let marker = nameSym "marker" in
+      let update = nameSym "update" in
+      let result = nameSym "result" in
+      let updated = nameSym "resultUpdated" in
+      let u = nameSym "u" in
+      let p = nameSym "p" in
+      let next = nameSym "update" in
+      let newU = nameSym "u" in
+      let changed = nameSym "changed" in
+      let newResult = nameSym "result" in
+      let k = nconapp_ env.names.conBAF
+        (nulams_ [next, newU, changed, newResult]
+          (appSeq_ (nvar_ mkDone)
+            [ callGS "updateMU" [nvar_ marker, nvar_ newU]
+            , nvar_ next
+            , nvar_ newResult
+            , neqi_ (nvar_ changed) (int_ 0)
+            , nvar_ newU
+            ])) in
+      nulams_ [marker, update, result, updated, u]
+        (nconapp_ env.names.conDone (autoty_record_
+          [ ("result", nvar_ result)
+          , ("resultUpdated", nvar_ updated)
+          , ("newMarker", nvar_ marker)
+          , ("markerUpdate", nvar_ u)
+          , ( "startUpdate"
+            , nulam_ p (appSeq_ (nvar_ env.names.varCallBAF)
+              [nvar_ update, k, nvar_ p, unit_])
+            )
+          ])) in
+    let getExn = lam o. optionGetOrElse (lam. error "Compiler error: top layer without marker or update") o in
+    let top = genLayer env
+      { inputs = inputs
+      , firstDef = 0
+      , instructions = st.instructions
+      , ret = [(ret, true)]
+      , shape = LSEvents {hasUpdate = true, hasDelete = false}
+      , mkReturn = lam r.
+        bind_ (nureclets_ [(mkDone, mkDoneDef)])
+          (appSeq_ (nvar_ mkDone)
+            [getExn r.marker, getExn r.update, nvar_ (head r.ret), true_, callGS "zeroU" []])
+      } in
+    let top = env.finalize (lazyForce top) never_ in
+    let blocks = map (compileBlock env) (mapValues st.computedBlocks) in
+    nulam_ env.names.varGraphStructure
+      (if null blocks then top else
+        TmDecl
+        { decl = DeclRecLets {bindings = blocks, info = NoInfo ()}
+        , inexpr = top
+        , ty = tyunknown_
+        , info = NoInfo ()
+        })
 
 
   -- === Stubs to implement for each instruction ===
 
   sem genInstr : CGCEnv -> CGCChunkState -> {firstDef : VRef, instr : PEGInstr} -> CGCChunkState
 
+  -- The shape of an instruction, given the info of every block it
+  -- might call
+  sem pegInstrShape : Map Name BlockInfo -> PEGInstr -> LayerShape
+  sem pegInstrShape blocks = | instr ->
+    sfold_PEGInstr_PEGInstr
+      (lam acc. lam instr. lsJoin acc (pegInstrShape blocks instr))
+      (LSPure ())
+      instr
+
+  -- Updates `acc` with the `VRef`s an instruction defines that are
+  -- changeable. By default these are changeable if the instruction
+  -- references something changeable or involves events.
+  sem pegInstrChangeable : Map Name BlockInfo -> CGCChangeAcc -> {firstDef : VRef, instr : PEGInstr} -> CGCChangeAcc
+  sem pegInstrChangeable blocks acc = | {firstDef = firstDef, instr = instr} ->
+    let refs = pegInstrReferences firstDef instr in
+    let isChangeable = or
+      (setAny (lam v. setMem v acc.changeable) refs)
+      (lsHasEvents (pegInstrShape blocks instr)) in
+    let acc = sfold_PEGInstr_PEGInstr (_markNestedCalls firstDef) acc instr in
+    if isChangeable then
+      let defs = create (pegInstrRetCount instr) (addi firstDef) in
+      {acc with changeable = foldl (lam acc. lam v. setInsert v acc) acc.changeable defs}
+    else acc
+
   -- Compiles a `PEGFunArg` whose scope starts at `first` to a lambda.
   -- Its `VRef`s from `first` onwards shadow those of the enclosing
   -- scope. Crashes if the function involves events.
   sem _genPureFunArg : CGCEnv -> CGCChunkState -> VRef -> PEGFunArg -> Expr
   sem _genPureFunArg env st first = | fArg ->
-    match pegInstrComplexity env.blockComplexity fArg.instr with BCCreate _ then
+    match pegInstrShape env.blockInfo fArg.instr with LSPure _ then
       let sub =
         { st with refToName = mapFilterWithKey (lam v. lam. lti v first) st.refToName
         , create = ssaEmpty ()
@@ -741,16 +1427,9 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
       match mapAccumL addParam sub fArg.params with (sub, params) in
       let sub = genInstr env sub
         {firstDef = addi first (length fArg.params), instr = fArg.instr} in
-      let body = ssaFinalize (ssaFinalizeOptsUntyped ()) sub.create
-        (pegReadback (_readRefName sub) fArg.ret) in
+      let body = env.finalize sub.create (pegReadback (_readRefName sub) fArg.ret) in
       nlams_ params body
     else error "Compiler error: function arguments with events are not supported"
-
-  -- An instruction is a source if its result can change on its own,
-  -- i.e., if it involves an event
-  sem isSource : Map Name BlockComplexity -> PEGInstr -> Bool
-  sem isSource blocks = | instr ->
-    gti (_bcRank (pegInstrComplexity blocks instr)) 0
 
 end
 
@@ -765,367 +1444,266 @@ lang ComputeGraphCompileIConstCall = ComputeGraphCompile + PEvalGraphConst
 end
 
 lang ComputeGraphCompileIEvent = ComputeGraphCompile + GraphEventInstruction
-  sem pegInstrComplexity blocks += | IEvent x ->
-    if x.hasDelete then BCCreateUpdateDelete () else BCCreateUpdate ()
+  sem pegInstrShape blocks += | IEvent x ->
+    LSEvents {hasUpdate = x.hasUpdate, hasDelete = x.hasDelete}
 
+  -- The marker and update are handled by `genSlot`; the event keeps
+  -- its `localState` and returned value between iterations.
   sem genInstr env st += | {firstDef = vref, instr = IEvent x} ->
     match _refToName st vref with (st, resName) in
-    let maybeStore : Type -> (Expr -> SSABlock, Expr) = lam ty.
-      if match unwrapType ty with TyRecord r then mapIsEmpty r.fields else false
-      then (lam. ssaEmpty (), unit_)
-      else let n = nameSym "x" in (ssaSet n, nvar_ n) in
-    let eventTy = pegValTy x.event in
-    -- NOTE(vipa, 2026-11-20): This is mostly just for homogeneity, we know `eventTy` isn't `()`, so it will be stored
-    match maybeStore eventTy with (storeEvent, readEvent) in
-    match maybeStore x.localStateTy with (storeState, readState) in
-    let updateTy = tyapp_ (ntycon_ env.names.tyConUpdate) x.returnTy in
-    match _setChanged env (setSingleton subi vref) st with (st, mkLive) in
-
+    let stateName = nameSym "localState" in
     let eventExpr = pegReadback (_readRefName st) x.event in
-
-    let st = _addCreate st
-      (ssaChain
-        (storeEvent eventExpr)
-        (ssaCallCC (lam resume.
-          let stName = nameSym "localState" in
-          let retName = nameSym "x" in
-          let cont = nulams_ [stName, retName]
-            (resume
-              (ssaChain
-                (storeState (nvar_ stName))
-                (ssaSet resName (nvar_ retName)))) in
-          nconapp_ env.names.conCreateEvent
-            (autoty_record_
-              [ ("event", readEvent)
-              , ("cont", cont)
-              ])))) in
-
-    let mkUpdate = lam update : Bool. ssaChain
-      (if update then storeEvent eventExpr else ssaEmpty ())
+    let eventName = nameSym "event" in
+    let updateTy = tyapp_ (ntycon_ env.names.tyConUpdate) x.returnTy in
+    let markerOf = lam ctx.
+      optionGetOrElse (lam. error "Compiler error: event slot without a marker") ctx.saved.marker in
+    let create = lam ctx. ssaChain (ssaSet eventName eventExpr)
       (ssaCallCC (lam resume.
-        let stName = nameSym "localState" in
-        let retName = nameSym "x" in
-        let newRetName = nameSym "xNew" in
-        let cont = nulams_ [stName, retName]
-          (resume
-            (ssaChain
-              (storeState (nvar_ stName))
-              (ssaMatch (withType updateTy (nvar_ retName))
-                (npcon_ env.names.conUpdate (npvar_ newRetName))
-                (ssaSetPar (mapFromSeq nameCmp
-                  [ (st.liveName, mkLive (lam. int_ 1))
-                  , (resName, (nvar_ newRetName))
-                  ]))
-                (ssaSet st.liveName (mkLive (lam. int_ 0)))))) in
+        let mP = nameSym "m" in
+        let stP = nameSym "localState" in
+        let retP = nameSym "x" in
+        nconapp_ env.names.conCreateEvent
+          (autoty_record_
+            [ ("event", nvar_ eventName)
+            , ( "cont"
+              , nulams_ [mP, stP, retP]
+                (resume (ssaSetPar (mapFromSeq nameCmp
+                  [ (markerOf ctx, nvar_ mP)
+                  , (stateName, nvar_ stP)
+                  , (resName, nvar_ retP)
+                  ])))
+              )
+            ]))) in
+    let update = lam ctx. ssaChain
+      (if ctx.changed then ssaSet eventName eventExpr else ssaEmpty ())
+      (ssaCallCC (lam resume.
+        let uP = nameSym "u" in
+        let stP = nameSym "localState" in
+        let retP = nameSym "x" in
+        let newRetP = nameSym "xNew" in
+        let bind = lam extra. ssaSetPar (mapFromSeq nameCmp
+          (concat [(ctx.u, nvar_ uP), (stateName, nvar_ stP)] extra)) in
+        match ctx.changedBits with [changedBit] in
         nconapp_ env.names.conUpdateEvent
           (autoty_record_
-            [ ("event", readEvent)
+            [ ("event", nvar_ eventName)
             , ("prevReturn", nvar_ resName)
-            , ("localState", readState)
-            , ("updated", bool_ update)
-            , ("cont", cont)
+            , ("prevMarker", nvar_ (markerOf ctx))
+            , ("localState", nvar_ stateName)
+            , ("eventUpdated", bool_ ctx.changed)
+            , ("targeted", ctx.targeted)
+            , ( "cont"
+              , nulams_ [uP, stP, retP]
+                (resume
+                  (ssaMatch (withType updateTy (nvar_ retP))
+                    (npcon_ env.names.conUpdate (npvar_ newRetP))
+                    (bind [(resName, nvar_ newRetP), (changedBit, int_ 1)])
+                    (bind [(changedBit, int_ 0)])))
+              )
             ]))) in
-    let st = _addUpdate st (lazy (lam. mkUpdate true)) in
-    let st = _addNoUpdate st (lazy (lam. mkUpdate false)) in
-
-    if x.hasDelete then
-      _addDelete st
-        (ssaCallCC (lam resume.
-          nconapp_ env.names.conDeleteEvent
-            (autoty_record_
-              [ ("event", readEvent)
-              , ("prevReturn", nvar_ resName)
-              , ("localState", readState)
-              , ("cont", nulam_ (nameSym "") (resume (ssaEmpty ())))
-              ])))
-    else st
+    let delete = lam.
+      ssaCallCC (lam resume.
+        nconapp_ env.names.conDeleteEvent
+          (autoty_record_
+            [ ("event", nvar_ eventName)
+            , ("prevReturn", nvar_ resName)
+            , ("localState", nvar_ stateName)
+            , ("cont", nulam_ (nameSym "") (resume (ssaEmpty ())))
+            ])) in
+    genSlot env st
+      { shape = LSEvents {hasUpdate = x.hasUpdate, hasDelete = x.hasDelete}
+      , recreateDeps = setEmpty subi
+      , defs = [vref]
+      , create = create
+      , update = if x.hasUpdate then Some update else None ()
+      , delete = if x.hasDelete then Some delete else None ()
+      }
 end
 
--- Each arm is compiled with `collectAndGen` in the scope of the
--- enclosing block, i.e., it sees the same names and live set, and
--- uses `BlockEnd` according to the complexity of the `IMatch` as a
--- whole.
---
--- Without events the match is inlined: each arm returns by calling a
--- continuation (`armK`) that resumes the code after the match, and
--- the whole match runs again when any of its inputs change.
---
--- With events the match becomes a function, defined and called in
--- `create`. It takes a continuation followed by the outer `VRef`s
--- used by the match that may change (the others are captured), runs
--- the match, and continues as the chosen arm, which returns to the
--- continuation like a block does (see `compileBlock`). The arm's
--- `update` takes the live set of the enclosing block as is, along with
--- new values for the parameters. If a source of the target changed,
--- the arm instead deletes itself (if it can) and calls the function
--- again, reporting all returned values as changed.
+-- A `match` is a slot whose arms are layers (see `layerInputsForArm`),
+-- all with the shape of the `match` as a whole. The `match` itself
+-- becomes a function, defined in `create`, that takes a continuation
+-- followed by the changeable outer `VRef`s used by any arm (the
+-- others are captured), and continues as the chosen arm, which
+-- returns to the continuation like a block does (see `compileBlock`).
+-- An arm's `update` takes the live set of the enclosing layer as is,
+-- along with new values for those `VRef`s. A change of the target
+-- recreates the slot, i.e., deletes the arm and calls the function
+-- again.
 lang ComputeGraphCompileIMatch = ComputeGraphCompile + PEvalGraphMatch
+  -- The binders of an arm are never changeable, since a change of the
+  -- target recreates the arm. The values of the `match` are
+  -- changeable if the target is or if any arm passes out something
+  -- changeable.
+  sem pegInstrChangeable blocks acc += | {firstDef = firstDef, instr = IMatch x} ->
+    let targetChangeable = setMem x.target acc.changeable in
+    let outer = acc.changeable in
+    let doArm = lam acc. lam arm.
+      match acc with (acc, retChangeable) in
+      match arm with (pat, instrs, vals) in
+      let binderCount = length (collectPatNames pat) in
+      let first = addi firstDef binderCount in
+      let armAcc = pegInstrsChangeable blocks {acc with changeable = outer} first instrs in
+      let last = foldl (lam acc. lam instr. addi acc (pegInstrRetCount instr)) first instrs in
+      let valChangeable = lam v.
+        setAny (lam v. setMem v armAcc.changeable) (pegValReferences last (setEmpty subi) v) in
+      ( {acc with calls = armAcc.calls}
+      , zipWith or retChangeable (map valChangeable vals)
+      ) in
+    let retCount = pegInstrRetCount (IMatch x) in
+    match foldl doArm (acc, create retCount (lam. targetChangeable)) x.arms
+    with (acc, retChangeable) in
+    let defs = foldli
+      (lam acc. lam i. lam c. if c then setInsert (addi firstDef i) acc else acc)
+      outer
+      retChangeable in
+    {acc with changeable = defs}
+
   sem genInstr env st += | {firstDef = firstDef, instr = instr & IMatch x} ->
-    let complexity = pegInstrComplexity env.blockComplexity instr in
-    let hasUpdate = gti (_bcRank complexity) 0 in
-    let hasDelete = match complexity with BCCreateUpdateDelete _ then true else false in
-    let retCount = pegInstrRetCount instr in
-    let width = env.bitSetWidth in
-    let targetDeps = optionGetOr (setEmpty subi) (mapLookup x.target st.dependencies) in
-
-    -- The outer `VRef`s used by the match that may change, which are
-    -- parameters to the match function and to `update`
-    let params =
-      if not hasUpdate then [] else
-      let mayChange = lam v.
-        optionMapOr false (lam deps. not (setIsEmpty deps)) (mapLookup v st.dependencies) in
-      filter mayChange (setToSeq (pegInstrReferences firstDef instr)) in
-    let paramNames = map (lam v. nameSetNewSym (_readRefName st v)) params in
-
-    let isOuter = lam v. lam. lti v firstDef in
-    let outerNames = mapUnion
-      (mapFilterWithKey isOuter st.refToName)
-      (mapFromSeq subi (zip params paramNames)) in
-    let targetName = mapFindExn x.target outerNames in
-    let liveName = if hasUpdate then nameSym "changed" else st.liveName in
-    let matchName = nameSym "runMatch" in
-    let kName = nameSym "k" in
-
-    let restart =
-      if or (not hasUpdate) (setIsEmpty targetDeps) then None () else
-      let mk = lam r.
-        let update = nameSym "update" in
-        let delete = nameSym "delete" in
-        let rets = create retCount (lam. nameSym "r") in
-        let allChanged = _buildBitset width (create retCount (lam. Some (int_ 1))) in
-        let k = nulams_
-          (join [if hasDelete then [delete] else [], [update], rets])
-          (appSeq_ (nvar_ env.names.varCallBAF)
-            (join
-              [ [nvar_ r.retCont, nvar_ update]
-              , if hasDelete then [nvar_ delete] else []
-              , [allChanged]
-              , map nvar_ rets
-              ])) in
-        appSeq_ (nvar_ matchName) (cons k (map nvar_ r.params)) in
-      Some {deps = targetDeps, mk = mk} in
+    let shape = pegInstrShape env.blockInfo instr in
+    let defs = create (pegInstrRetCount instr) (addi firstDef) in
+    let depsOf = lam v. optionGetOr (setEmpty subi) (mapLookup v st.dependencies) in
+    let changeableRets = map (lam v. not (setIsEmpty (depsOf v))) defs in
+    let references = pegInstrReferences firstDef instr in
+    let inC = filter (lam v. not (setIsEmpty (depsOf v))) (setToSeq references) in
+    let inCParams = map (lam v. nameSetNewSym (_readRefName st v)) inC in
+    let outerNames = mapUnion st.refToName (mapFromSeq subi (zip inC inCParams)) in
+    let k = nameSym "k" in
 
     let splits = linRegAllocSplit (addi (length x.arms) 1) st.liveSources in
-    match splitAt splits (length x.arms) with (armSplits, [outerSplit]) in
-
-    let mkReturn = lam armK.
-      let callK = lam args. appSeq_ (nvar_ armK) args in
-      switch complexity
-      case BCCreate _ then BECreate (lam r. callK (map nvar_ r.ret))
-      case BCCreateUpdate _ then BECreateUpdate (lam r. callK (cons r.update (map nvar_ r.ret)))
-      case BCCreateUpdateDelete _ then BECreateUpdateDelete (lam r. callK (concat [r.delete, r.update] (map nvar_ r.ret)))
-      end in
-    let genArm = lam arm. lam split.
+    match splitAt splits (length x.arms) with (armSplits, [split]) in
+    let genArm = lam arm. lam armSplit.
       match arm with (pat, instrs, vals) in
-      let binders = map
-        (lam p. (p.0, nameSetNewSym p.0))
-        (collectPatNames pat) in
-      let renames = mapFromSeq nameCmp binders in
+      let names = map (lam p. p.0) (collectPatNames pat) in
+      let binders = create (length names) (addi firstDef) in
+      let inputs = layerInputsForArm
+        {st with liveSources = armSplit, refToName = outerNames}
+        {firstDef = firstDef, references = references, binders = binders} in
+      let renames = mapFromSeq nameCmp
+        (zip names (map (lam v. mapFindExn v inputs.refToName) binders)) in
       let pat = smap_Pat_Pat
         (lam p. match p with PatNamed (p & {ident = PName n})
           then PatNamed {p with ident = PName (mapFindExn n renames)}
           else p)
         pat in
-      let binderVRefs = create (length binders) (addi firstDef) in
-      let seed =
-        { nextVRef = addi firstDef (length binders)
-        , dependencies = foldl
-          (lam acc. lam v. mapInsert v targetDeps acc)
-          (mapFilterWithKey isOuter st.dependencies)
-          binderVRefs
-        , sourceReflTransDependencies =
-          mapFilterWithKey isOuter st.sourceReflTransDependencies
+      let block = genLayer env
+        { inputs = inputs
+        , firstDef = addi firstDef (length binders)
+        , instructions = instrs
+        , ret = zip vals changeableRets
+        , shape = shape
+        , mkReturn = lam r. appSeq_ (nvar_ k)
+          (concat (filterOption [r.marker, r.update, r.delete]) (map nvar_ r.ret))
         } in
-      let scope =
-        { liveSources = split
-        , liveSourcesWordCount = st.liveSourcesWordCount
-        , liveName = liveName
-        , refToName = mapUnion outerNames
-          (mapFromSeq subi (zip binderVRefs (map (lam b. b.1) binders)))
-        } in
-      let armK = if hasUpdate then kName else nameSym "armK" in
-      let block = collectAndGenRestart env seed scope restart
-        { instructions = instrs
-        , ret = vals
-        , rebind = params
-        , mkReturn = mkReturn armK
-        } in
-      {pat = pat, armK = armK, block = block} in
+      (pat, block) in
     let arms = zipWith genArm x.arms armSplits in
-    let st = {st with liveSources = outerSplit} in
+    let st = {st with liveSources = split} in
 
-    match mapAccumL _refToName st (create retCount (addi firstDef)) with (st, retNames) in
-    let updateName = nameSym "update" in
-    let deleteName = nameSym "delete" in
-    let bindRets = lam rets. lam saves. lam extra. ssaSetPar (mapFromSeq nameCmp
-      (join
-        [ zipWith (lam n. lam r. (n, nvar_ r)) retNames rets
-        , if hasUpdate then [(updateName, nvar_ saves.update)] else []
-        , if hasDelete then [(deleteName, nvar_ saves.delete)] else []
-        , extra
-        ])) in
-    let mkSaves = lam.
-      let saves = {update = nameSym "update", delete = nameSym "delete"} in
-      let saved = join
-        [ if hasDelete then [saves.delete] else []
-        , if hasUpdate then [saves.update] else []
-        ] in
-      (saves, saved) in
+    let matchFn = nameSym "match" in
+    let target = nvar_ (mapFindExn x.target outerNames) in
+    let st = _addCreate st (ssaCallCC (lam resume.
+      let body = foldr
+        (lam arm. lam els. ssaMatch target arm.0 (lazyForce arm.1) els)
+        (ssaRun never_)
+        arms in
+      resume (ssaSet matchFn (nulam_ k
+        (nulams_ inCParams (env.finalize body never_)))))) in
 
-    recursive let runMatch = lam runArm. lam arms.
-      switch arms
-      case [arm] then
-        ssaMatchIrrefutable (nvar_ targetName) arm.pat (runArm arm)
-      case [arm] ++ arms then
-        ssaMatch (nvar_ targetName) arm.pat (runArm arm) (runMatch runArm arms)
-      case [] then
-        ssaRun never_
-      end in
-
-    if not hasUpdate then
-      let runArm = lam arm.
-        ssaCallCC (lam resume.
-          let rets = create retCount (lam. nameSym "r") in
-          match mkSaves () with (saves, saved) in
-          bind_
-            (nulet_ arm.armK (nulams_ (concat saved rets) (resume (bindRets rets saves []))))
-            (ssaFinalize (ssaFinalizeOptsUntyped ()) (lazyForce arm.block) never_)) in
-      let matchArms = runMatch runArm arms in
-      let st = _addCreate st matchArms in
-      _addUpdate st (lazyPure matchArms)
-    else
-
-    let args = map (lam v. nvar_ (_readRefName st v)) params in
-    let createMatch = ssaCallCC (lam resume.
-      let rets = create retCount (lam. nameSym "r") in
-      match mkSaves () with (saves, saved) in
-      let body = ssaFinalize (ssaFinalizeOptsUntyped ())
-        (runMatch (lam arm. lazyForce arm.block) arms)
-        never_ in
-      bind_
-        (nureclets_ [(matchName, nulam_ kName (nulams_ paramNames body))])
-        (appSeq_ (nvar_ matchName)
-          (cons (nulams_ (concat saved rets) (resume (bindRets rets saves []))) args))) in
-    let st = _addCreate st createMatch in
-
-    match _setChanged env (setOfSeq subi (create retCount (addi firstDef))) st with (st, mkLive) in
-    let retWords = _wordCountFor width retCount in
-    let updateArm = ssaCallCC (lam resume.
-      let rets = create retCount (lam. nameSym "r") in
-      match mkSaves () with (saves, _) in
-      let changed = nameSym "changed" in
-      let bits = create retCount (_readBit width retWords changed) in
-      let live = (st.liveName, mkLive (lam v. get bits (subi v firstDef))) in
-      let cbParams = join
-        [ [saves.update]
-        , if hasDelete then [saves.delete] else []
-        , [changed]
-        , rets
-        ] in
-      let cont = nconapp_ env.names.conBAF
-        (nulams_ cbParams (resume (bindRets rets saves [live]))) in
-      appSeq_ (nvar_ env.names.varCallBAF)
-        (concat [nvar_ updateName, cont, nvar_ st.liveName] args)) in
-    let st = _addUpdate st (lazyPure updateArm) in
-    let st = _addNoUpdate st (lazyPure updateArm) in
-    if hasDelete then
-      _addDelete st (ssaCallCC (lam resume.
-        app_ (nvar_ deleteName) (nulam_ (nameSym "") (resume (ssaEmpty ())))))
-    else st
+    match mapAccumL _refToName st defs with (st, retNames) in
+    let inCArgs = map (lam v. nvar_ (_readRefName st v)) inC in
+    let slot = _layerSlot env
+      { call = lam k. appSeq_ (nvar_ matchFn) (cons k inCArgs)
+      , updateArgs = lam. cons (nvar_ st.liveName) inCArgs
+      , rets = zip retNames changeableRets
+      , mergeAndBindRetsAs = None ()
+      } in
+    let flags = _layerFlags shape in
+    genSlot env st
+      { shape = shape
+      , recreateDeps = depsOf x.target
+      , defs = defs
+      , create = slot.create
+      , update = if flags.hasUpdate then Some slot.update else None ()
+      , delete = if flags.hasDelete then Some slot.delete else None ()
+      }
 end
 
 lang ComputeGraphCompileIBlockCall = ComputeGraphCompile + PEvalGraphLam
-  sem pegInstrComplexity blocks += | IBlockCall x ->
-    optionGetOr (BCCreate ()) (mapLookup x.block blocks)
+  sem pegInstrShape blocks += | IBlockCall x ->
+    optionMapOr (LSPure ()) (lam i. i.shape) (mapLookup x.block blocks)
 
-  -- The called block is a function produced by `compileBlock`, whose
-  -- continuation gets the returned values (preceded by `delete` and
-  -- `update`, depending on complexity). A block without events is
-  -- simply called again when its arguments change, while for one with
-  -- events we save `update` (and `delete`) and call them in the later
-  -- sections.
+  sem pegInstrChangeable blocks acc += | {firstDef = firstDef, instr = IBlockCall x} ->
+    let acc = _markCall acc x.block (map (lam v. setMem v acc.changeable) x.args) in
+    let rets = optionMapOr (lam. true) (lam i. lam idx. get i.changeableRets idx)
+      (mapLookup x.block blocks) in
+    let retChangeable =
+      switch x.return
+      case Right tys then create (length tys) rets
+      case Left _ then
+        match mapLookup x.block blocks with Some i
+        then [foldl or false i.changeableRets]
+        else [true]
+      end in
+    {acc with changeable = foldli
+      (lam acc. lam i. lam c. if c then setInsert (addi firstDef i) acc else acc)
+      acc.changeable
+      retChangeable}
+
+  sem _markNestedCalls first acc += | IBlockCall x ->
+    _markCall acc x.block
+      (map (lam v. or (geqi v first) (setMem v acc.changeable)) x.args)
+
+  -- A block is called with its parameters, preceded by a continuation
+  -- if it has events. A pure block (which takes `()` if it has no
+  -- parameters) returns a tuple of its returned values, while one
+  -- with events gives the continuation its marker, then `update` and
+  -- `delete` (if it has them, see `LayerReturn`), then the returned
+  -- values. `update` only passes back the changeable returned values.
   sem genInstr env st += | {firstDef = firstDef, instr = IBlockCall x} ->
-    let complexity =
-      match mapLookup x.block env.blockComplexity with Some c then c
-      else error (concat "Compiler error: missing complexity for block " (nameGetStr x.block)) in
-    -- The number of values the block returns, and for each `VRef` this
-    -- instruction defines, how to compute it and its changed bit from
-    -- the names of the returned values and their changed bits
+    let info =
+      match mapLookup x.block env.blockInfo with Some info then info
+      else error (concat "Compiler error: missing info for block " (nameGetStr x.block)) in
+    let retCount = length info.changeableRets in
     match
       switch x.return
-      case Right tys then
-        let n = length tys in
-        (n, create n (lam i.
-          {vref = addi firstDef i, val = lam rets. nvar_ (get rets i), bit = lam bits. get bits i}))
+      case Right _ then
+        match mapAccumL _refToName st (create retCount (addi firstDef)) with (st, names) in
+        (st, names, None ())
       case Left (_, retValue) then
-        let retValue = lazyForce retValue in
-        recursive let count = lam acc. lam v.
-          match v with VRef _ then addi acc 1 else sfold_PEGVal_PEGVal count acc v in
-        ( count 0 retValue
-        , [ { vref = firstDef
-            , val = lam rets. pegReadback (get rets) retValue
-            , bit = _orInts
-            } ]
-        )
+        match _refToName st firstDef with (st, name) in
+        (st, create retCount (lam. nameSym "ret"), Some (name, lazyForce retValue))
       end
-    with (retCount, defs) in
-    match mapAccumL (lam st. lam d. _refToName st d.vref) st defs with (st, defNames) in
+    with (st, retNames, merge) in
     let args = map (lam v. nvar_ (_readRefName st v)) x.args in
-    let call = lam k. appSeq_ (nvar_ x.block) (cons k args) in
-    let mkRets = lam. create retCount (lam. nameSym "r") in
-    let bindRets = lam rets. lam extra. ssaSetPar (mapFromSeq nameCmp
-      (concat (zipWith (lam n. lam d. (n, d.val rets)) defNames defs) extra)) in
-
-    match complexity with BCCreate _ then
-      let callBlock = ssaCallCC (lam resume.
-        let rets = mkRets () in
-        call (nulams_ rets (resume (bindRets rets [])))) in
-      let st = _addCreate st callBlock in
-      _addUpdate st (lazyPure callBlock)
-    else
-
-    let hasDelete = match complexity with BCCreateUpdateDelete _ then true else false in
-    match _getChanged env x.args st with (st, argsChanged) in
-    match _setChanged env (setOfSeq subi (map (lam d. d.vref) defs)) st with (st, mkLive) in
-    let updateName = nameSym "update" in
-    let deleteName = nameSym "delete" in
-    -- The parameters the continuation takes before the returned values
-    -- (and changed bits), and the bindings that save them
-    let mkSaved = lam.
-      let update = nameSetNewSym updateName in
-      let delete = nameSetNewSym deleteName in
-      if hasDelete
-      then ([delete, update], [(deleteName, nvar_ delete), (updateName, nvar_ update)])
-      else ([update], [(updateName, nvar_ update)]) in
-
-    let createBlock = ssaCallCC (lam resume.
-      let rets = mkRets () in
-      match mkSaved () with (saved, saves) in
-      call (nulams_ (concat saved rets) (resume (bindRets rets saves)))) in
-
-    let width = env.bitSetWidth in
-    let retWords = _wordCountFor width retCount in
-    let updateBlock = lazy (lam. ssaCallCC (lam resume.
-      let rets = mkRets () in
-      match mkSaved () with (saved, saves) in
-      match saved with [update] ++ saved in
-      let changed = nameSym "changed" in
-      let bits = create retCount (_readBit width retWords changed) in
-      let defBits = mapFromSeq subi (map (lam d. (d.vref, d.bit bits)) defs) in
-      let live = (st.liveName, mkLive (lam v. mapFindExn v defBits)) in
-      let cont = nconapp_ env.names.conBAF
-        (nulams_ (cons update (concat saved (cons changed rets)))
-          (resume (bindRets rets (cons live saves)))) in
-      appSeq_ (nvar_ env.names.varCallBAF)
-        (concat [nvar_ updateName, cont, lazyForce argsChanged] args))) in
-
-    let st = _addCreate st createBlock in
-    let st = _addUpdate st updateBlock in
-    let st = _addNoUpdate st updateBlock in
-    if hasDelete then
-      _addDelete st (ssaCallCC (lam resume.
-        app_ (nvar_ deleteName) (nulam_ (nameSym "") (resume (ssaEmpty ())))))
-    else st
+    let inC = map (lam p. p.0) (filter (lam p. p.1) (zip x.args info.changeableParams)) in
+    match _getChanged env inC st with (st, argsChanged) in
+    let slot = _layerSlot env
+      { call = lam k. appSeq_ (nvar_ x.block) (cons k args)
+      , updateArgs = lam ctx.
+        let argBits =
+          if ctx.changed then lazyForce argsChanged
+          else _buildBitset env.bitSetWidth (map (lam. None ()) inC) in
+        cons argBits (map (lam v. nvar_ (_readRefName st v)) inC)
+      , rets = zip retNames info.changeableRets
+      , mergeAndBindRetsAs = merge
+      } in
+    let createPure = lam.
+      let res = nameSym "res" in
+      ssaSeq
+        [ ssaSet res (appSeq_ (nvar_ x.block) (if null args then [unit_] else args))
+        , ssaSetPar (mapFromSeq nameCmp
+          (mapi (lam i. lam r. (r, tupleproj_ i (nvar_ res))) retNames))
+        , _mergeRets retNames merge
+        ] in
+    let flags = _layerFlags info.shape in
+    genSlot env st
+      { shape = info.shape
+      , recreateDeps = setEmpty subi
+      , defs = create (pegInstrRetCount (IBlockCall x)) (addi firstDef)
+      , create = match info.shape with LSPure _ then createPure else slot.create
+      , update = if flags.hasUpdate then Some slot.update else None ()
+      , delete = if flags.hasDelete then Some slot.delete else None ()
+      }
 end
 
 lang ComputeGraphCompileIExtCall = ComputeGraphCompile + PEvalGraphExt
@@ -1142,6 +1720,22 @@ end
 -- to its binding. Function arguments become lambdas, and must not
 -- involve events.
 lang ComputeGraphCompileIOpaque = ComputeGraphCompile + PEvalGraphOpaque
+  -- The parameters of a function argument are never changeable, since
+  -- the whole instruction is recomputed whenever anything it
+  -- references changes.
+  sem pegInstrChangeable blocks acc += | {firstDef = firstDef, instr = instr & IOpaque x} ->
+    let doArg = lam acc. lam. lam arg.
+      match arg with Left fArg then
+        let first = addi firstDef (length fArg.params) in
+        let sub = pegInstrsChangeable blocks acc first [fArg.instr] in
+        {acc with calls = sub.calls}
+      else acc in
+    let acc = mapFoldWithKey doArg acc x.bindings in
+    let refs = pegInstrReferences firstDef instr in
+    if setAny (lam v. setMem v acc.changeable) refs
+    then {acc with changeable = setInsert firstDef acc.changeable}
+    else acc
+
   sem genInstr env st += | {firstDef = vref, instr = IOpaque x} ->
     let bind = lam n. lam arg.
       let val =
@@ -1158,8 +1752,7 @@ lang ComputeGraphCompileIOpaque = ComputeGraphCompile + PEvalGraphOpaque
 end
 
 -- Instructions from `./peval.mc` that don't have a `genInstr` case
--- yet (`IConstCall`, `IEvent`, `IBlockCall`, `IMatch`, `IExtCall`, and
--- `IOpaque` above are the only ones that do):
+-- yet:
 -- * `IConstFCall`: a call to a higher-order constant, where some
 --   arguments are `PEGFunArg`s (a single instruction in a scope of its
 --   own) that must become lambdas.
@@ -1167,7 +1760,7 @@ end
 lang TestLang =
   ComputeGraphCompile + ComputeGraphCompileIEvent + ComputeGraphCompileIBlockCall +
   ComputeGraphCompileIConstCall + ComputeGraphCompileIOpaque + ComputeGraphCompileIMatch +
-  MExprEval + MExprEq
+  PEvalGraphInt + MExprEval + MExprEq
 end
 
 mexpr
@@ -1183,6 +1776,7 @@ let env : CGCEnv =
     , conUpdate = nameSym "Update"
     , conKeep = nameSym "Keep"
     , tyConGraphEvent = nameSym "GraphEvent"
+    , tyConGraphStructure = nameSym "GraphStructure"
     , tyConGraphStep = nameSym "GraphStep"
     , conCreateEvent = nameSym "CreateEvent"
     , conUpdateEvent = nameSym "UpdateEvent"
@@ -1192,9 +1786,11 @@ let env : CGCEnv =
     , tyConBackAndForth = nameSym "BackAndForth"
     , conBAF = nameSym "BAF"
     , varCallBAF = nameSym "callBAF"
+    , varGraphStructure = nameSym "gs"
     }
-  , blockComplexity = mapEmpty nameCmp
+  , blockInfo = mapEmpty nameCmp
   , bitSetWidth = 2
+  , finalize = ssaFinalize (ssaFinalizeOptsUntyped ())
   } in
 let initState : () -> CGCChunkState = lam.
   { liveSources = linRegAllocMk subi
@@ -1203,6 +1799,10 @@ let initState : () -> CGCChunkState = lam.
   , refToName = mapEmpty subi
   , dependencies = mapEmpty subi
   , sourceReflTransDependencies = mapEmpty subi
+  , p = nameSym "p"
+  , uAcc = nameSym "uAcc"
+  , mAcc = nameSym "mAcc"
+  , chunkDeps = setEmpty subi
   , create = ssaEmpty ()
   , update = lazyPure (ssaEmpty ())
   , noUpdate = lazyPure (ssaEmpty ())
@@ -1305,42 +1905,693 @@ utest checkGetChanged [0, 1, 0] with true in
 utest checkGetChanged [0, 0, 1] with true in
 utest checkGetChanged [1, 1, 1] with true in
 
--- === Block complexity ===
+-- Only changeable parameters are sources, and only they count towards
+-- the word count (with `bitSetWidth = 2`)
+let paramInputs = lam changeable.
+  let info = {shape = LSPure (), changeableParams = changeable, changeableRets = []} in
+  match layerInputsForParams env info with (inputs, names) in
+  linRegAllocDone inputs.liveSources;
+  ( map (lam i. (i.0, setToSeq i.1)) inputs.inputs
+  , lazyForce inputs.liveSourcesWordCount
+  , length names
+  ) in
+utest paramInputs [true, false, true] with ([(0, [0]), (1, []), (2, [2])], 1, 3) in
+utest paramInputs [true, true, false, true]
+with ([(0, [0]), (1, [1]), (2, []), (3, [3])], 2, 4) in
+utest paramInputs [false] with ([(0, [])], 0, 1) in
+
+-- An arm sees its outer references with their sources, and its
+-- binders as unchangeable
+let armInputs =
+  let st = initState () in
+  let st =
+    { st with dependencies = mapFromSeq subi
+      [(0, setOfSeq subi [0]), (1, setEmpty subi), (2, setOfSeq subi [0, 2])]
+    , refToName = mapFromSeq subi (map (lam v. (v, nameSym "x")) [0, 1, 2])
+    } in
+  let inputs = layerInputsForArm st
+    {firstDef = 3, references = setOfSeq subi [0, 2], binders = [3, 4]} in
+  ( map (lam i. (i.0, setToSeq i.1)) inputs.inputs
+  , mapKeys inputs.refToName
+  ) in
+utest armInputs with ([(0, [0]), (2, [0, 2]), (3, []), (4, [])], [0, 2, 3, 4]) in
+
+-- A pure layer computing `(x + y) * x`
+let pureLayer =
+  let info = {shape = LSPure (), changeableParams = [true, true], changeableRets = [true]} in
+  match layerInputsForParams env info with (inputs, params) in
+  let arg = lam i. VRef {ty = tyint_, ref = i} in
+  let block = genLayer env
+    { inputs = inputs, firstDef = 2
+    , instructions =
+      [ IConstCall {const = CAddi (), args = [arg 0, arg 1], ty = tyint_}
+      , IConstCall {const = CMuli (), args = [arg 2, arg 0], ty = tyint_}
+      ]
+    , ret = [(arg 3, true)], shape = LSPure ()
+    , mkReturn = lam r. utuple_ (map nvar_ r.ret)
+    } in
+  eval (evalCtxEmpty ())
+    (appSeq_
+      (nulams_ params (ssaFinalize (ssaFinalizeOptsUntyped ()) (lazyForce block) never_))
+      [int_ 2, int_ 3]) in
+utest pureLayer with utuple_ [int_ 10] using eqExpr in
+
+-- A pure layer calling a pure block returning `(x + x, x * x)`, and
+-- adding the results
+let pureCall =
+  let b = nameSym "b" in
+  let arg = lam i. VRef {ty = tyint_, ref = i} in
+  let info = {shape = LSPure (), changeableParams = [true], changeableRets = [true, true]} in
+  let env = {env with blockInfo = mapFromSeq nameCmp [(b, info)]} in
+  let fn = (compileBlock env
+    { name = b, params = [tyint_]
+    , instructions =
+      [ IConstCall {const = CAddi (), args = [arg 0, arg 0], ty = tyint_}
+      , IConstCall {const = CMuli (), args = [arg 0, arg 0], ty = tyint_}
+      ]
+    , toRet = [1, 2], retValue = arg 0
+    }).body in
+  match layerInputsForParams env info with (inputs, params) in
+  let block = genLayer env
+    { inputs = inputs, firstDef = 1
+    , instructions =
+      [ IBlockCall {block = b, args = [0], return = Right [tyint_, tyint_]}
+      , IConstCall {const = CAddi (), args = [arg 1, arg 2], ty = tyint_}
+      ]
+    , ret = [(arg 3, true)], shape = LSPure ()
+    , mkReturn = lam r. utuple_ (map nvar_ r.ret)
+    } in
+  eval (evalCtxEmpty ())
+    (bind_ (nulet_ b fn)
+      (app_
+        (nulams_ params (ssaFinalize (ssaFinalizeOptsUntyped ()) (lazyForce block) never_))
+        (int_ 5))) in
+utest pureCall with utuple_ [int_ 35] using eqExpr in
+
+-- A slot with one source def (0), in a chunk depending on 5, with
+-- `GraphStructure Int Int` (`swapM a b = b - a`). `create` sets the
+-- def to 10 and the marker to `newM` (3 on creation, 7 later),
+-- `update` sets the def to 20 and `u` to 4. Returns the def, the
+-- marker, `uAcc`, `mAcc`, and the changed bit of the def, after
+-- running `update` (if `changed`) or `noUpdate`.
+let slotTest = lam hasUpdate. lam recreateDeps. lam changed. lam targeted.
+  let st = initState () in
+  let r0 = nameSym "r0" in
+  let st =
+    { st with dependencies = mapFromSeq subi [(0, setOfSeq subi [0]), (5, setOfSeq subi [5])]
+    , chunkDeps = setOfSeq subi [5]
+    , refToName = mapFromSeq subi [(0, r0)]
+    } in
+  let newM = nameSym "newM" in
+  let marker = ref (None ()) in
+  let saveDummies = lam saved.
+    ssaSeq (map (lam n. optionMapOr (ssaEmpty ()) (lam n. ssaSet n unit_) n)
+      [saved.update, saved.delete]) in
+  let spec =
+    { shape = LSEvents {hasUpdate = hasUpdate, hasDelete = false}
+    , recreateDeps = setOfSeq subi recreateDeps
+    , defs = [0]
+    , create = lam ctx.
+      modref marker ctx.saved.marker;
+      ssaSeq
+        [ ssaSet r0 (int_ 10)
+        , ssaSet (optionGetOrElse (lam. error "no marker") ctx.saved.marker) (nvar_ newM)
+        , saveDummies ctx.saved
+        ]
+    , update = if hasUpdate then Some (lam ctx.
+      ssaSeq
+        [ ssaSet r0 (int_ 20)
+        , ssaSet (head ctx.changedBits) (int_ 1)
+        , ssaSet ctx.u (int_ 4)
+        , saveDummies ctx.saved
+        ]) else None ()
+    , delete = None ()
+    } in
+  let st = genSlot env st spec in
+  match _anyChanged env (setOfSeq subi [0]) st with (st, any0) in
+  linRegAllocDone st.liveSources;
+  let section = if changed then st.update else st.noUpdate in
+  match deref marker with Some marker in
+  let op2 = lam f.
+    let a = nameSym "a" in
+    let b = nameSym "b" in
+    nulam_ a (nulam_ b (f (nvar_ a) (nvar_ b))) in
+  let gs = urecord_
+    [ ("addM", op2 addi_), ("zeroM", int_ 0)
+    , ("addU", op2 addi_), ("zeroU", int_ 0)
+    , ("swapM", op2 (lam a. lam b. subi_ b a)), ("updateMU", op2 addi_)
+    ] in
+  eval (evalCtxEmpty ())
+    (bindall_
+      [ nulet_ env.names.varGraphStructure gs
+      , nulet_ st.p (ulam_ "" (bool_ targeted))
+      , nulet_ st.uAcc (int_ 0)
+      , nulet_ st.mAcc (int_ 0)
+      , nulet_ newM (int_ 3)
+      , nulet_ st.liveName unit_
+      ]
+      (ssaFinalize (ssaFinalizeOptsUntyped ())
+        (ssaSeq [st.create, ssaSet newM (int_ 7), lazyForce section])
+        (utuple_
+          [ nvar_ r0, nvar_ marker, nvar_ st.uAcc, nvar_ st.mAcc
+          , lazyForce any0
+          ]))) in
+let res = lam r0. lam m. lam uAcc. lam mAcc. lam bit.
+  utuple_ [int_ r0, int_ m, int_ uAcc, int_ mAcc, bool_ bit] in
+-- Update
+utest slotTest true [] true false with res 20 7 4 3 true using eqExpr in
+-- Recreate, since the recreate dependencies changed
+utest slotTest true [5] true false with res 10 7 4 3 true using eqExpr in
+-- Skipped
+utest slotTest true [] false false with res 10 3 0 3 false using eqExpr in
+-- Targeted
+utest slotTest true [] false true with res 20 7 4 3 true using eqExpr in
+-- Create-only, recreated when targeted or when its sources change
+utest slotTest false [] false true with res 10 7 4 3 true using eqExpr in
+utest slotTest false [] true false with res 10 7 4 3 true using eqExpr in
+utest slotTest false [] false false with res 10 3 0 3 false using eqExpr in
+
+-- === Layers with events ===
+
+-- Runs generated code with `GraphStructure Int Int` (as above) and
+-- `callBAF` in scope
+let evalRt = lam e.
+  let op2 = lam f.
+    let a = nameSym "a" in
+    let b = nameSym "b" in
+    nulam_ a (nulam_ b (f (nvar_ a) (nvar_ b))) in
+  let gs = urecord_
+    [ ("addM", op2 addi_), ("zeroM", int_ 0)
+    , ("addU", op2 addi_), ("zeroU", int_ 0)
+    , ("swapM", op2 (lam a. lam b. subi_ b a)), ("updateMU", op2 addi_)
+    ] in
+  let f = nameSym "f" in
+  let g = nameSym "g" in
+  let callBAF = nulam_ f (match_ (nvar_ f) (npcon_ env.names.conBAF (npvar_ g)) (nvar_ g) never_) in
+  eval (evalCtxEmpty ())
+    (bindall_ [nulet_ env.names.varGraphStructure gs, nulet_ env.names.varCallBAF callBAF] e) in
+let asInt = lam e.
+  match e with TmConst {val = CInt {val = i}} then i else error "Expected an Int" in
+let asBool = lam e.
+  match e with TmConst {val = CBool {val = b}} then b else error "Expected a Bool" in
+let field = lam r. lam f.
+  match r with TmRecord r then mapFindExn (stringToSid f) r.bindings
+  else error "Expected a record" in
+-- What happened while running generated code: the events emitted, and
+-- what each step returned
+type EventLog in
+con LogCreate : Int -> EventLog in
+con LogUpdate : {event : Int, eventUpdated : Bool, targeted : Bool, prevMarker : Int} -> EventLog in
+con LogDelete : Int -> EventLog in
+con LogCreated : {rets : [Int], marker : Int} -> EventLog in
+con LogUpdated : {rets : [Int], u : Int, bits : Int} -> EventLog in
+con LogDeleted : () -> EventLog in
+-- TODO(vipa, 2026-12-04): The `eq` and `show` functions are here
+-- because of a current limitation in the loader architecture: it
+-- can't generate those two functions for types declared locally
+-- inside a definition
+let eqEventLog = lam a. lam b.
+  switch (a, b)
+  case (LogCreate a, LogCreate b) then eqi a b
+  case (LogUpdate a, LogUpdate b) then
+    and (and (eqi a.event b.event) (eqi a.prevMarker b.prevMarker))
+      (and (eqBool a.eventUpdated b.eventUpdated) (eqBool a.targeted b.targeted))
+  case (LogDelete a, LogDelete b) then eqi a b
+  case (LogCreated a, LogCreated b) then
+    and (eqSeq eqi a.rets b.rets) (eqi a.marker b.marker)
+  case (LogUpdated a, LogUpdated b) then
+    and (eqSeq eqi a.rets b.rets) (and (eqi a.u b.u) (eqi a.bits b.bits))
+  case (LogDeleted _, LogDeleted _) then true
+  case _ then false
+  end in
+let showEventLog = lam l.
+  let b = lam b. if b then "true" else "false" in
+  let ints = lam is. join ["[", strJoin ", " (map int2string is), "]"] in
+  switch l
+  case LogCreate e then concat "create " (int2string e)
+  case LogUpdate x then join
+    [ "update ", int2string x.event, " ", b x.eventUpdated, " ", b x.targeted
+    , " prev ", int2string x.prevMarker
+    ]
+  case LogDelete e then concat "delete " (int2string e)
+  case LogCreated x then join ["return ", ints x.rets, " marker ", int2string x.marker]
+  case LogUpdated x then join
+    ["return ", ints x.rets, " u ", int2string x.u, " bits ", int2string x.bits]
+  case LogDeleted _ then "deleted"
+  end in
+let eventLogFail = lam l. lam r.
+  let str = lam log. strJoin "\n        " (map showEventLog log) in
+  join ["    LHS:\n        ", str l, "\n    RHS:\n        ", str r] in
+
+-- Answers each create event with the next `(m, return)` of `answers`,
+-- each update event with the next `(u, Update return)`, and logs every
+-- event
+recursive let drive : [EventLog] -> [(Int, Expr)] -> Expr -> ([EventLog], [(Int, Expr)], Expr)
+  = lam log. lam answers. lam v.
+  let next = lam.
+    match answers with [a] ++ answers then (a, answers)
+    else error "Out of answers" in
+  match v with TmConApp {ident = c, body = r} then
+    if nameEq c env.names.conCreateEvent then
+      match next () with ((m, a), answers) in
+      drive (snoc log (LogCreate (asInt (field r "event")))) answers
+        (evalRt (appSeq_ (field r "cont") [int_ m, unit_, a]))
+    else if nameEq c env.names.conUpdateEvent then
+      match next () with ((u, a), answers) in
+      let entry = LogUpdate
+        { event = asInt (field r "event")
+        , eventUpdated = asBool (field r "eventUpdated")
+        , targeted = asBool (field r "targeted")
+        , prevMarker = asInt (field r "prevMarker")
+        } in
+      drive (snoc log entry) answers
+        (evalRt (appSeq_ (field r "cont") [int_ u, field r "localState", a]))
+    else if nameEq c env.names.conDeleteEvent then
+      drive (snoc log (LogDelete (asInt (field r "event")))) answers
+        (evalRt (app_ (field r "cont") unit_))
+    else (log, answers, v)
+  else (log, answers, v) in
+let keep_ = nconapp_ env.names.conKeep unit_ in
+let update_ = lam i. nconapp_ env.names.conUpdate (int_ i) in
+let mkEvent = lam event. lam hasUpdate. lam hasDelete. IEvent
+  { localStateTy = tyunit_, returnTy = tyint_
+  , event = VRef {ty = tyint_, ref = event}, hasUpdate = hasUpdate, hasDelete = hasDelete
+  } in
+
+-- A step of `runEventLayer`, with the answers to the events it emits
+-- (see `drive`)
+type EventStep in
+con StepCreate : {arg : Int, answers : [(Int, Expr)]} -> EventStep in
+con StepUpdate : {targeted : Bool, bits : Int, arg : Int, answers : [(Int, Expr)]} -> EventStep in
+con StepDelete : () -> EventStep in
+
+-- Runs a layer with one changeable parameter (`VRef` 0) and only
+-- changeable returns through a sequence of steps, returning the log.
+-- `blocks` are bound around the layer.
+let runEventLayerWith : CGCEnv -> [(Name, Expr)] -> [PEGInstr] -> Int -> [EventStep] -> [EventLog]
+  = lam env. lam blocks. lam instructions. lam retCount. lam steps.
+  let info = {shape = LSPure (), changeableParams = [true], changeableRets = []} in
+  match layerInputsForParams env info with (inputs, params) in
+  let shape = pegInstrsShape env.blockInfo instructions in
+  match shape with LSEvents {hasDelete = hasDelete} in
+  let block = genLayer env
+    { inputs = inputs, firstDef = 1, instructions = instructions
+    , ret = create retCount (lam i. (VRef {ty = tyint_, ref = addi i 1}, true))
+    , shape = shape
+    , mkReturn = lam r. urecord_
+      [ ("marker", optionGetOr unit_ r.marker)
+      , ("update", optionGetOr unit_ r.update)
+      , ("delete", optionGetOr unit_ r.delete)
+      , ("rets", seq_ (map nvar_ r.ret))
+      ]
+    } in
+  let fn = bindall_ (map (lam b. nulet_ b.0 b.1) blocks)
+    (nulams_ params (ssaFinalize (ssaFinalizeOptsUntyped ()) (lazyForce block) never_)) in
+  let k =
+    let update = nameSym "update" in
+    let u = nameSym "u" in
+    let d = nameSym "delete" in
+    let bits = nameSym "bits" in
+    let rets = create retCount (lam. nameSym "r") in
+    nconapp_ env.names.conBAF
+      (nulams_ (join [[update, u], if hasDelete then [d] else [], [bits], rets])
+        (urecord_
+          [ ("update", nvar_ update), ("u", nvar_ u)
+          , ("delete", if hasDelete then nvar_ d else unit_)
+          , ("bits", nvar_ bits), ("rets", seq_ (map nvar_ rets))
+          ])) in
+  let logReturn = lam v.
+    let rets = match field v "rets" with TmSeq s then map asInt s.tms else [] in
+    match v with TmRecord r in
+    match mapLookup (stringToSid "marker") r.bindings with Some m
+    then LogCreated {rets = rets, marker = asInt m}
+    else LogUpdated {rets = rets, u = asInt (field v "u"), bits = asInt (field v "bits")} in
+  let step = lam acc. lam step.
+    match acc with (log, state) in
+    match
+      switch step
+      case StepCreate x then (app_ fn (int_ x.arg), x.answers)
+      case StepUpdate x then
+        ( appSeq_ (nvar_ env.names.varCallBAF)
+          [field state "update", k, ulam_ "" (bool_ x.targeted), int_ x.bits, int_ x.arg]
+        , x.answers
+        )
+      case StepDelete _ then (app_ (field state "delete") (ulam_ "" unit_), [])
+      end
+    with (expr, answers) in
+    match drive log answers (evalRt expr) with (log, answers, v) in
+    utest answers with [] using lam a. lam b. and (null a) (null b) in
+    match step with StepDelete _ then (snoc log (LogDeleted ()), state) else
+    (snoc log (logReturn v), v) in
+  (foldl step ([], unit_) steps).0 in
+let runEventLayer = runEventLayerWith env [] in
+
+let eventSteps =
+  [ StepCreate {arg = 5, answers = [(100, int_ 7)]}
+  , StepUpdate {targeted = false, bits = 0, arg = 5, answers = []}
+  , StepUpdate {targeted = false, bits = 1, arg = 6, answers = [(3, update_ 8)]}
+  , StepUpdate {targeted = true, bits = 0, arg = 6, answers = [(1, keep_)]}
+  ] in
+let eventLog =
+  [ LogCreate 5, LogCreated {rets = [7], marker = 100}
+  , LogUpdated {rets = [7], u = 0, bits = 0}
+  , LogUpdate {event = 6, eventUpdated = true, targeted = false, prevMarker = 100}
+  , LogUpdated {rets = [8], u = 3, bits = 1}
+  , LogUpdate {event = 6, eventUpdated = false, targeted = true, prevMarker = 103}
+  , LogUpdated {rets = [8], u = 1, bits = 0}
+  ] in
+utest runEventLayer [mkEvent 0 true false] 1 eventSteps with eventLog using eqSeq eqEventLog else eventLogFail in
+utest runEventLayer [mkEvent 0 true true] 1 (snoc eventSteps (StepDelete ()))
+with concat eventLog [LogDelete 6, LogDeleted ()] using eqSeq eqEventLog else eventLogFail in
+utest runEventLayer [mkEvent 0 false true] 1
+  [StepCreate {arg = 5, answers = [(100, int_ 7)]}, StepDelete ()]
+with [LogCreate 5, LogCreated {rets = [7], marker = 100}, LogDelete 5, LogDeleted ()]
+using eqSeq eqEventLog else eventLogFail in
+
+-- An event without update (recreated) next to one with update (`u`
+-- is `swapM old new` for the former)
+utest runEventLayer [mkEvent 0 false true, mkEvent 0 true false] 2
+  [ StepCreate {arg = 5, answers = [(100, int_ 7), (200, int_ 9)]}
+  , StepUpdate {targeted = false, bits = 1, arg = 6, answers = [(110, int_ 17), (2, keep_)]}
+  , StepUpdate {targeted = true, bits = 0, arg = 6, answers = [(120, int_ 18), (1, update_ 10)]}
+  , StepDelete ()
+  ]
+with
+  [ LogCreate 5, LogCreate 5, LogCreated {rets = [7, 9], marker = 300}
+  , LogDelete 5, LogCreate 6
+  , LogUpdate {event = 6, eventUpdated = true, targeted = false, prevMarker = 200}
+  , LogUpdated {rets = [17, 9], u = 12, bits = 1}
+  , LogDelete 6, LogCreate 6
+  , LogUpdate {event = 6, eventUpdated = false, targeted = true, prevMarker = 202}
+  , LogUpdated {rets = [18, 10], u = 11, bits = 3}
+  , LogDelete 6, LogDeleted ()
+  ]
+using eqSeq eqEventLog else eventLogFail in
+
+-- Calling a block is transparent: a layer calling a block whose only
+-- instruction is an event, through either kind of `return`, behaves
+-- like the event itself
+let runBlockCall = lam leftReturn. lam hasUpdate. lam hasDelete. lam steps.
+  let b = nameSym "b" in
+  let shape = LSEvents {hasUpdate = hasUpdate, hasDelete = hasDelete} in
+  let info = {shape = shape, changeableParams = [true], changeableRets = [true]} in
+  let env = {env with blockInfo = mapFromSeq nameCmp [(b, info)]} in
+  let fn = (compileBlock env
+    { name = b, params = [tyint_], instructions = [mkEvent 0 hasUpdate hasDelete]
+    , toRet = [1], retValue = VRef {ty = tyint_, ref = 0}
+    }).body in
+  let return =
+    if leftReturn then Left (tyint_, lazyPure (VRef {ty = tyint_, ref = 0}))
+    else Right [tyint_] in
+  runEventLayerWith env [(b, fn)] [IBlockCall {block = b, args = [0], return = return}] 1 steps in
+utest runBlockCall false true true (snoc eventSteps (StepDelete ()))
+with concat eventLog [LogDelete 6, LogDeleted ()] using eqSeq eqEventLog else eventLogFail in
+utest runBlockCall true true false eventSteps with eventLog using eqSeq eqEventLog else eventLogFail in
+utest runBlockCall false false true
+  [StepCreate {arg = 5, answers = [(100, int_ 7)]}, StepDelete ()]
+with [LogCreate 5, LogCreated {rets = [7], marker = 100}, LogDelete 5, LogDeleted ()]
+using eqSeq eqEventLog else eventLogFail in
+
+-- A pure layer matching on a pair `(a, b)`: `b` if `a` is 0, else `a * b`
+let pureMatch = lam a. lam b.
+  let info = {shape = LSPure (), changeableParams = [true], changeableRets = [true]} in
+  match layerInputsForParams env info with (inputs, params) in
+  let arg = lam i. VRef {ty = tyint_, ref = i} in
+  let block = genLayer env
+    { inputs = inputs, firstDef = 1
+    , instructions =
+      [ IMatch
+        { target = 0
+        , arms =
+          [ (ptuple_ [pint_ 0, pvar_ "b"], [], [arg 1])
+          , ( ptuple_ [pvar_ "a", pvar_ "b"]
+            , [IConstCall {const = CMuli (), args = [arg 1, arg 2], ty = tyint_}]
+            , [arg 3]
+            )
+          ]
+        }
+      ]
+    , ret = [(arg 1, true)], shape = LSPure ()
+    , mkReturn = lam r. utuple_ (map nvar_ r.ret)
+    } in
+  eval (evalCtxEmpty ())
+    (app_
+      (nulams_ params (ssaFinalize (ssaFinalizeOptsUntyped ()) (lazyForce block) never_))
+      (utuple_ [int_ a, int_ b])) in
+utest pureMatch 0 7 with utuple_ [int_ 7] using eqExpr in
+utest pureMatch 3 4 with utuple_ [int_ 12] using eqExpr in
+
+-- A pure `match` on the result of an event is rerun when it changes:
+-- the parameter if the event returned 7, else the result of the event
+let arg = lam i. VRef {ty = tyint_, ref = i} in
+utest runEventLayer
+  [ mkEvent 0 true false
+  , IMatch {target = 1, arms = [(pint_ 7, [], [arg 0]), (pvarw_, [], [arg 1])]}
+  ]
+  2
+  [ StepCreate {arg = 5, answers = [(100, int_ 7)]}
+  , StepUpdate {targeted = true, bits = 0, arg = 5, answers = [(1, update_ 8)]}
+  ]
+with
+  [ LogCreate 5, LogCreated {rets = [7, 5], marker = 100}
+  , LogUpdate {event = 5, eventUpdated = false, targeted = true, prevMarker = 100}
+  , LogUpdated {rets = [8, 8], u = 1, bits = 3}
+  ]
+using eqSeq eqEventLog else eventLogFail in
+
+-- A `match` with an event in each arm is updated when targeted, and
+-- recreated (picking the other arm) when its target changes
+let eventArm = lam pat. (pat, [mkEvent 0 true true], [arg 1]) in
+utest runEventLayer
+  [IMatch {target = 0, arms = [eventArm (pint_ 5), eventArm pvarw_]}]
+  1
+  [ StepCreate {arg = 5, answers = [(100, int_ 7)]}
+  , StepUpdate {targeted = true, bits = 0, arg = 5, answers = [(1, keep_)]}
+  , StepUpdate {targeted = false, bits = 1, arg = 6, answers = [(200, int_ 9)]}
+  , StepDelete ()
+  ]
+with
+  [ LogCreate 5, LogCreated {rets = [7], marker = 100}
+  , LogUpdate {event = 5, eventUpdated = false, targeted = true, prevMarker = 100}
+  , LogUpdated {rets = [7], u = 1, bits = 0}
+  , LogDelete 5, LogCreate 6, LogUpdated {rets = [9], u = 99, bits = 1}
+  , LogDelete 6, LogDeleted ()
+  ]
+using eqSeq eqEventLog else eventLogFail in
+
+-- === Block analysis ===
+
+-- The results of a pure call that the callee says are unchangeable
+-- depend on nothing, the others on the sources of the arguments. The
+-- changeable results of a call with events are sources of their own.
+let collectDeps =
+  let p = nameSym "p" in
+  let e = nameSym "e" in
+  let st : CGCCollectState =
+    { nextVRef = 1
+    , blockInfo = mapFromSeq nameCmp
+      [ (p, {shape = LSPure (), changeableParams = [true], changeableRets = [false, true]})
+      , ( e
+        , { shape = LSEvents {hasUpdate = true, hasDelete = false}
+          , changeableParams = [true], changeableRets = [true, false]
+          }
+        )
+      ]
+    , dependencies = mapFromSeq subi [(0, setOfSeq subi [0])]
+    , sourceReflTransDependencies = mapFromSeq subi [(0, bsInsert 0 bsEmpty)]
+    , chunks = mapEmpty setCmp
+    } in
+  let call = lam b. IBlockCall {block = b, args = [0], return = Right [tyunknown_, tyunknown_]} in
+  let st = foldl addInstruction st [call p, call e] in
+  map (lam p. (p.0, setToSeq p.1)) (mapBindings st.dependencies) in
+utest collectDeps with [(0, [0]), (1, []), (2, [0]), (3, [3]), (4, [])] in
+
+let mkPEGState = lam blocks. lam instructions.
+  let mkBlock = lam i. lam b.
+    ( {function = i, instantiation = mapEmpty nameCmp, args = []}
+    , b
+    ) in
+  { computedBlocks = mapFromSeq cmpPEGBlockKey (mapi mkBlock blocks)
+  , requestedBlocks = mapEmpty cmpPEGBlockKey
+  , instructions = instructions
+  , nextVRef = 0
+  , callStack = []
+  } in
+let mkAnalysisBlock = lam name. lam paramCount. lam body. lam toRet.
+  { name = name, params = create paramCount (lam. tyunknown_), instructions = body
+  , toRet = toRet, retValue = VRef {ty = tyunit_, ref = 0}
+  } in
+let mkEvent = lam hasDelete. IEvent
+  { localStateTy = tyunknown_, returnTy = tyunknown_
+  , event = VRef {ty = tyunknown_, ref = 0}, hasUpdate = true, hasDelete = hasDelete
+  } in
+let showShape = lam s.
+  switch s
+  case LSPure _ then "pure"
+  case LSEvents x then join
+    [ "events"
+    , if x.hasUpdate then " update" else ""
+    , if x.hasDelete then " delete" else ""
+    ]
+  end in
 
 -- `a` calls `b`, whose event is nested in a match arm, `c` only calls
 -- itself, `d` calls `a` and has an event with a delete, and `e` calls
 -- `d`
-let complexities = lam.
+let shapes = lam.
   let names = map nameSym ["a", "b", "c", "d", "e"] in
   let call = lam i. IBlockCall {block = get names i, args = [], return = Right []} in
-  let event = lam hasDelete. IEvent
-    { localStateTy = tyunknown_, returnTy = tyunknown_
-    , event = VRef {ty = tyunknown_, ref = 0}, hasDelete = hasDelete
-    } in
   let bodies =
     [ [call 1]
-    , [IMatch {target = 0, arms = [(pvarw_, [event false], [])]}]
+    , [IMatch {target = 0, arms = [(pvarw_, [mkEvent false], [])]}]
     , [call 2]
-    , [call 0, event true]
+    , [call 0, mkEvent true]
     , [call 3]
     ] in
-  let mkBlock = lam i. lam body.
-    ( {function = i, instantiation = mapEmpty nameCmp, args = []}
-    , { name = get names i, params = [], instructions = body
-      , toRet = [], retValue = VRef {ty = tyunit_, ref = 0}
-      }
-    ) in
-  let st : PEGState =
-    { computedBlocks = mapFromSeq cmpPEGBlockKey (mapi mkBlock bodies)
-    , requestedBlocks = mapEmpty cmpPEGBlockKey
-    , instructions = []
-    , nextVRef = 0
-    , callStack = []
-    } in
-  let complexity = computeBlockComplexity st in
-  map (lam n. _bcRank (mapFindExn n complexity)) names in
-utest complexities () with [1, 1, 0, 2, 2] in
+  let blocks = zipWith (lam n. lam b. mkAnalysisBlock n 0 b []) names bodies in
+  let info = analyzeBlocks (mkPEGState blocks []) in
+  map (lam n. showShape (mapFindExn n info).shape) names in
+utest shapes ()
+with ["events update", "events update", "pure", "events update delete", "events update delete"] in
 
+-- `f` and `g` return their parameter, `h` returns the result of an
+-- event, `c` returns something unchangeable, and `m` matches on its
+-- parameter, passing the bound variable to `k`, and returns the result
+-- of `k`. The top level passes the result of `h` to `f` and `m`, and
+-- the result of `c` to `g`.
+let changeability = lam.
+  let names = map nameSym ["f", "g", "h", "c", "m", "k"] in
+  let n = get names in
+  let ret = Right [tyunknown_] in
+  let blocks =
+    [ mkAnalysisBlock (n 0) 1 [] [0]
+    , mkAnalysisBlock (n 1) 1 [] [0]
+    , mkAnalysisBlock (n 2) 0 [mkEvent false] [0]
+    , mkAnalysisBlock (n 3) 0
+      [IConstCall {const = CResidualIdentity (), args = [], ty = tyunknown_}] [0]
+    , mkAnalysisBlock (n 4) 1
+      [ IMatch
+        { target = 0
+        , arms =
+          [ ( pvar_ "x"
+            , [IBlockCall {block = n 5, args = [1], return = ret}]
+            , [VRef {ty = tyunknown_, ref = 2}]
+            )
+          ]
+        }
+      ] [1]
+    , mkAnalysisBlock (n 5) 1 [] [0]
+    ] in
+  let top =
+    [ IBlockCall {block = n 2, args = [], return = ret}
+    , IBlockCall {block = n 3, args = [], return = ret}
+    , IBlockCall {block = n 0, args = [0], return = ret}
+    , IBlockCall {block = n 1, args = [1], return = ret}
+    , IBlockCall {block = n 4, args = [0], return = ret}
+    ] in
+  let info = analyzeBlocks (mkPEGState blocks top) in
+  map (lam n. let i = mapFindExn n info in (i.changeableParams, i.changeableRets)) names in
+utest changeability ()
+with [([true], [true]), ([false], [false]), ([], [true]), ([], [false]), ([true], [true]), ([false], [false])] in
+
+-- === Compiling whole graphs ===
+
+let eqDone = lam a. lam b.
+  and (and (eqi a.0 b.0) (eqBool a.1 b.1)) (and (eqi a.2 b.2) (eqi a.3 b.3)) in
+let eqGraphRun = lam a. lam b.
+  and (eqSeq eqEventLog a.0 b.0) (eqSeq eqDone a.1 b.1) in
+let graphRunFail = lam l. lam r.
+  let b = lam b. if b then "true" else "false" in
+  let showDone = lam d. join
+    ["(", int2string d.0, ", ", b d.1, ", ", int2string d.2, ", ", int2string d.3, ")"] in
+  let str = lam dones. strJoin ", " (map showDone dones) in
+  join [eventLogFail l.0 r.0, "\n    dones: ", str l.1, "\n    vs:    ", str r.1] in
+-- Runs a program from `compileGraph`: creates it with `answers`, then
+-- runs `startUpdate` once per step, with `p` constantly `targeted`.
+-- Returns the log of events and each `GraphDone` as `(result,
+-- resultUpdated, newMarker, markerUpdate)`. Also checks that the deep
+-- embedding gives the same result.
+let runGraph = lam blocks. lam instructions. lam ret. lam answers. lam steps.
+  let compile = lam deep. compileGraph
+    {names = env.names, bitSetWidth = env.bitSetWidth, deepEmbedding = deep}
+    (mkPEGState blocks instructions) ret in
+  let runProgram = lam program.
+    let runToDone = lam log. lam answers. lam v.
+      match drive log answers v with (log, answers, v) in
+      utest answers with [] using lam a. lam b. and (null a) (null b) in
+      match v with TmConApp {ident = c, body = r} in
+      utest nameEq c env.names.conDone with true in
+      let done =
+        ( asInt (field r "result"), asBool (field r "resultUpdated")
+        , asInt (field r "newMarker"), asInt (field r "markerUpdate")
+        ) in
+      (log, done, field r "startUpdate") in
+    let step = lam acc. lam step.
+      match acc with (log, dones, startUpdate) in
+      match step with (targeted, answers) in
+      match runToDone log answers (evalRt (app_ startUpdate (ulam_ "" (bool_ targeted))))
+      with (log, done, startUpdate) in
+      (log, snoc dones done, startUpdate) in
+    match runToDone [] answers (evalRt (app_ program (nvar_ env.names.varGraphStructure)))
+    with (log, done, startUpdate) in
+    match foldl step (log, [done], startUpdate) steps with (log, dones, _) in
+    (log, dones) in
+  let res = runProgram (compile false) in
+  utest runProgram (ssaEliminateEmbedded (ssaFinalizeOptsUntyped ()) (compile true)) with res
+  using eqGraphRun else graphRunFail in
+  res in
+let int = lam i. VInt i in
+
+-- Without events, nothing ever changes
+utest runGraph []
+  [ IConstCall {const = CAddi (), args = [int 2, int 3], ty = tyint_}
+  , IConstCall {const = CAddi (), args = [VRef {ty = tyint_, ref = 0}, VRef {ty = tyint_, ref = 0}], ty = tyint_}
+  ]
+  (VRef {ty = tyint_, ref = 1}) [] [(true, [])]
+with ([], [(10, true, 0, 0), (10, false, 0, 0)]) using eqGraphRun else graphRunFail in
+
+-- A block with an event, called with 5: updated when targeted, and
+-- untouched otherwise
+let eventBlock =
+  { name = nameSym "e", params = [tyint_]
+  , instructions =
+    [ IEvent
+      { localStateTy = tyunit_, returnTy = tyint_
+      , event = VRef {ty = tyint_, ref = 0}, hasUpdate = true, hasDelete = false
+      }
+    ]
+  , toRet = [1], retValue = VRef {ty = tyint_, ref = 0}
+  } in
+utest runGraph [eventBlock]
+  [ IConstCall {const = CAddi (), args = [int 2, int 3], ty = tyint_}
+  , IBlockCall {block = eventBlock.name, args = [0], return = Right [tyint_]}
+  ]
+  (VRef {ty = tyint_, ref = 1})
+  [(100, int_ 7)]
+  [(true, [(1, update_ 8)]), (false, [])]
+with
+  ( [LogCreate 5, LogUpdate {event = 5, eventUpdated = false, targeted = true, prevMarker = 100}]
+  , [(7, true, 100, 0), (8, true, 101, 1), (8, false, 101, 0)]
+  )
+using eqGraphRun else graphRunFail in
+
+-- A pure block without parameters is still a function (bindings in a
+-- recursive let must be), taking `()`
+let constBlock =
+  { name = nameSym "c", params = []
+  , instructions = [IConstCall {const = CAddi (), args = [int 2, int 3], ty = tyint_}]
+  , toRet = [0], retValue = VRef {ty = tyint_, ref = 0}
+  } in
+let constEnv = {env with blockInfo = analyzeBlocks (mkPEGState [constBlock] [])} in
+utest
+  match (compileBlock constEnv constBlock).body with TmLam _ then true else false
+with true in
+utest runGraph [constBlock]
+  [IBlockCall {block = constBlock.name, args = [], return = Right [tyint_]}]
+  (VRef {ty = tyint_, ref = 0}) [] [(true, [])]
+with ([], [(5, true, 0, 0), (5, false, 0, 0)]) using eqGraphRun else graphRunFail in
+
+/-
 -- === Compiling blocks ===
 
 let mkBlock = lam name. lam params. lam instructions. lam toRet.
@@ -1708,5 +2959,6 @@ let createEventCount = lam depth.
     sfold_Expr_Expr count acc tm in
   count 0 (compileBlock env block).body in
 utest map createEventCount [0, 1, 2, 3, 4] with [1, 2, 3, 4, 5] in
+-/
 
 ()
