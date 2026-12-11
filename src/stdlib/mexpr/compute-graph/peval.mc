@@ -121,9 +121,10 @@ lang PEvalGraph = Ast + NamedPat + VarAst + RecLetsDeclAst + MExprCmp + PrettyPr
 
   -- This transforms a `PEGVal` into an `Expr` that constructs an
   -- equivalent value, retaining sharing via previously produced `let`
-  -- bindings. Not implemented for function-like types; we expect
-  -- those to disappear according to the assumptions listed at the
-  -- beginning of the file.
+  -- bindings. Of the function-like values, only functions defined in
+  -- the program (possibly partially applied) are implemented; we
+  -- expect the others to disappear according to the assumptions
+  -- listed at the beginning of the file.
   sem pegReadback : (VRef -> Name) -> PEGVal -> Expr
   sem pegReadback env = | VRef x -> withType x.ty (nvar_ (env x.ref))
 
@@ -542,7 +543,7 @@ end
 
 lang PEvalGraphLam = PEvalGraph + LamAst + PEvalGraphConst
   syn PEGVal +=
-  | VLam {sym : SymInt, isRecursiveCall : Bool, arity : Int, applied : [PEGVal], instantiated : Map Name Type, body : PEGState -> Map Name Type -> [PEGVal] -> (PEGState, PEGVal)}
+  | VLam {sym : SymInt, ident : Name, isRecursiveCall : Bool, arity : Int, applied : [PEGVal], instantiated : Map Name Type, body : PEGState -> Map Name Type -> [PEGVal] -> (PEGState, PEGVal)}
 
   syn PEGInstr +=
   | IBlockCall
@@ -727,6 +728,14 @@ lang PEvalGraphLam = PEvalGraph + LamAst + PEvalGraphConst
       (st, VLam {x with applied = applied})
     else error "Compiler error: different functions flow to the same place, which would require a residual function."
 
+  -- A function is read back as a reference to its definition, applied
+  -- to the arguments it has been given so far. This is only correct
+  -- where that definition is in scope, e.g., if the code read back is
+  -- placed in the program that was partially evaluated, after the
+  -- (global) definition of the function.
+  sem pegReadback env += | VLam x ->
+    appSeq_ (nvar_ x.ident) (map (pegReadback env) x.applied)
+
   sem pegValToString += | VLam x -> join
     [ "<lambda ", int2string x.sym
     , if null x.applied then ""
@@ -750,7 +759,7 @@ lang PEvalGraphLet = PEvalGraph + LetDeclAst + PEvalGraphLam
     let s = nameToSymInt [x.info] "Unsymbolized DeclLet in mkEvalDeclF!" x.ident in
     match mkLam x.body with Some (arity, f) then
       lam env. lam st.
-        let val = VLam {sym = s, isRecursiveCall = false, body = f env, arity = arity, applied = [], instantiated = mapEmpty nameCmp} in
+        let val = VLam {sym = s, ident = x.ident, isRecursiveCall = false, body = f env, arity = arity, applied = [], instantiated = mapEmpty nameCmp} in
         let env = {env with values = Cons ((s, val), env.values)} in
         (st, env)
     else
@@ -767,17 +776,17 @@ lang PEvalGraphRecLets = PEvalGraph + RecLetsDeclAst + PEvalGraphLam
       let s = nameToSymInt [binding.info]
         "Unsymbolized DeclRecLets binding in mkEvalDeclF!" binding.ident in
       match mkLam binding.body with Some f
-      then (s, f)
+      then (s, binding.ident, f)
       else errorSingle [binding.info] "Non-lambda in DeclRecLets rhs in mkEvalDeclF!" in
     let pairs = map prepLam x.bindings in
     lam env. lam st.
       let recEnv = mkThunk (lazy (lam. concat "recursive env in DeclRecLets at " (info2str x.info))) in
       let f = lam acc. lam pair.
-        match (acc, pair) with ((rValues, nValues), (s, (arity, f))) in
+        match (acc, pair) with ((rValues, nValues), (s, ident, (arity, f))) in
         let body = lam st. lam tyValues. lam args.
           f (recEnv.read ()) st tyValues args in
-        ( Cons ((s, VLam {sym = s, isRecursiveCall = true, arity = arity, applied = [], instantiated = mapEmpty nameCmp, body = body}), rValues)
-        , Cons ((s, VLam {sym = s, isRecursiveCall = false, arity = arity, applied = [], instantiated = mapEmpty nameCmp, body = body}), nValues)
+        ( Cons ((s, VLam {sym = s, ident = ident, isRecursiveCall = true, arity = arity, applied = [], instantiated = mapEmpty nameCmp, body = body}), rValues)
+        , Cons ((s, VLam {sym = s, ident = ident, isRecursiveCall = false, arity = arity, applied = [], instantiated = mapEmpty nameCmp, body = body}), nValues)
         ) in
       match foldl f (env.values, env.values) pairs with (rValues, nValues) in
       recEnv.write {env with values = rValues};
@@ -2660,12 +2669,20 @@ let vunit_ : PEGVal = VRecord {ty = tyunit_, bindings = mapEmpty cmpSID} in
 -- compared ignoring symbols.
 let vlam_ : Int -> [PEGVal] -> PEGVal = lam arity. lam applied. VLam
   { sym = 0
+  , ident = nameNoSym "vlam"
   , isRecursiveCall = false
   , arity = arity
   , applied = applied
   , instantiated = mapEmpty nameCmp
   , body = lam. error "vlam_ body"
   } in
+
+-- A function is read back as a reference to its definition, applied
+-- to what it has been given so far
+utest expr2str (pegReadback (lam. nameNoSym "unused") (vlam_ 3 [VInt 1, VInt 2]))
+with "vlam 1 2" in
+utest expr2str (pegReadback (lam. nameNoSym "unused") (vlam_ 1 []))
+with "vlam" in
 
 let vrecord_ : [(String, PEGVal)] -> PEGVal = lam bs.
   VRecord
