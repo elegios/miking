@@ -176,7 +176,7 @@ match argv with [_, input] then
   printLn (concat "    value " (pegValToString retVal));
 
   let compile = lam deep.
-    compileGraph {names = names, bitSetWidth = 63, deepEmbedding = deep} pegSt retVal in
+    compileGraph {names = names, bitSetWidth = 63, deepEmbedding = deep, paramCount = 0} pegSt retVal in
   printLn "\n=== Generated code (deep embedding) ===";
   printLn (expr2str (compile true));
   printLn "\n=== Generated code ===";

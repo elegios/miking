@@ -1303,12 +1303,16 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
 
   -- Compiles a fully forced `PEGState` whose top level returns `ret`
   -- to a program of type `all m. all u. GraphStructure m u ->
-  -- GraphStep m u o` (see `./runtime.mc`). The top level is always a
+  -- GraphStep m u o` (see `./runtime.mc`). If `paramCount` is
+  -- non-zero, then the first `paramCount` `VRef`s of the top level
+  -- are inputs of the graph, which the program takes as (curried)
+  -- arguments after the `GraphStructure`. These are fixed for the
+  -- lifetime of the graph, i.e., they're unchangeable. The top level is always a
   -- layer with events and `update`, even if it has no events, so
   -- every update ends in a `GraphDone`. With `deepEmbedding`, the
   -- `SSABlock`s are left as `TmSSA` nodes (see `ssaDeepEmbedding`),
   -- which `ssaEliminateEmbedded` turns into the full program.
-  sem compileGraph : {names : CGCNames, bitSetWidth : Int, deepEmbedding : Bool} -> PEGState -> PEGVal -> Expr
+  sem compileGraph : {names : CGCNames, bitSetWidth : Int, deepEmbedding : Bool, paramCount : Int} -> PEGState -> PEGVal -> Expr
   sem compileGraph config st = | ret ->
     let env =
       { names = config.names
@@ -1320,8 +1324,12 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
       } in
     let callGS = lam field. lam args.
       appSeq_ (recordproj_ field (nvar_ env.names.varGraphStructure)) args in
-    let info = {shape = LSPure (), changeableParams = [], changeableRets = [true]} in
-    match layerInputsForParams env info with (inputs, _) in
+    let info =
+      { shape = LSPure ()
+      , changeableParams = make config.paramCount false
+      , changeableRets = [true]
+      } in
+    match layerInputsForParams env info with (inputs, params) in
 
     -- `mkDone marker update result resultUpdated markerUpdate`, where
     -- `startUpdate` calls `update` and continues with `mkDone`
@@ -1360,7 +1368,7 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
     let getExn = lam o. optionGetOrElse (lam. error "Compiler error: top layer without marker or update") o in
     let top = genLayer env
       { inputs = inputs
-      , firstDef = 0
+      , firstDef = config.paramCount
       , instructions = st.instructions
       , ret = [(ret, true)]
       , shape = LSEvents {hasUpdate = true, hasDelete = false}
@@ -1372,13 +1380,14 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
     let top = env.finalize (lazyForce top) never_ in
     let blocks = map (compileBlock env) (mapValues st.computedBlocks) in
     nulam_ env.names.varGraphStructure
-      (if null blocks then top else
-        TmDecl
-        { decl = DeclRecLets {bindings = blocks, info = NoInfo ()}
-        , inexpr = top
-        , ty = tyunknown_
-        , info = NoInfo ()
-        })
+      (nulams_ params
+        (if null blocks then top else
+          TmDecl
+          { decl = DeclRecLets {bindings = blocks, info = NoInfo ()}
+          , inexpr = top
+          , ty = tyunknown_
+          , info = NoInfo ()
+          }))
 
 
   -- === Stubs to implement for each instruction ===
@@ -2513,7 +2522,7 @@ let graphRunFail = lam l. lam r.
 -- embedding gives the same result.
 let runGraph = lam blocks. lam instructions. lam ret. lam answers. lam steps.
   let compile = lam deep. compileGraph
-    {names = env.names, bitSetWidth = env.bitSetWidth, deepEmbedding = deep}
+    {names = env.names, bitSetWidth = env.bitSetWidth, deepEmbedding = deep, paramCount = 0}
     (mkPEGState blocks instructions) ret in
   let runProgram = lam program.
     let runToDone = lam log. lam answers. lam v.
