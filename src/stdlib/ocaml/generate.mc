@@ -641,6 +641,21 @@ lang OCamlGenerate = MExprAst + OCamlAst + OCamlTopGenerate + OCamlMatchGenerate
   | t -> smap_Expr_Expr (generate env) t
 end
 
+-- The argument type of a constructor, as the rest of this file wants
+-- to see it: a `TyRecord` if the argument is a record, in which case
+-- the record is inlined in the OCaml constructor. Type lifting has
+-- replaced each record type with a `TyCon` naming an entry in the
+-- type-lift environment, thus we look through such names.
+recursive let _constrArgType = use MExprAst in
+  lam typeLiftEnvMap. lam ty.
+  let ty = unwrapType ty in
+  match ty with TyCon {ident = ident} then
+    match mapLookup ident typeLiftEnvMap with Some ((TyRecord _ | TyCon _ | TyAlias _) & ty)
+    then _constrArgType typeLiftEnvMap ty
+    else ty
+  else ty
+end
+
 let _makeTypeDeclarations = lam typeLiftEnvMap. lam typeLiftEnv.
   use MExprAst in
   use OCamlTopAst in
@@ -660,8 +675,7 @@ let _makeTypeDeclarations = lam typeLiftEnvMap. lam typeLiftEnv.
           (snoc tops decl, recordFieldsToName)
       else match ty with TyVariant {constrs = constrs} then
         let fixConstrType = lam ty.
-          let ty = unwrapType ty in
-          match ty with TyRecord tr then
+          match _constrArgType typeLiftEnvMap ty with TyRecord tr then
             TyRecord {tr with fields = ocamlTypedFields tr.fields}
           else tyunknown_ in
         let constrs = mapMap fixConstrType constrs in
@@ -688,7 +702,7 @@ let _typeLiftEnvToGenerateEnv = use MExprAst in
               with constrs = mapInsert name ty env.constrs}
       else error "Type lifting error"
     else match ty with TyVariant {constrs = constrs} then
-      let constrs = mapMap unwrapType constrs in
+      let constrs = mapMap (_constrArgType typeLiftEnvMap) constrs in
       {env with constrs = mapUnion env.constrs constrs,
                 variants = mapInsert name constrs env.variants}
     else
