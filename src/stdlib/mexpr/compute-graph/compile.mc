@@ -175,8 +175,10 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
   -- `PEGState`, as a monotone fixpoint (shape and changeability
   -- depend on each other through calls). The top-level instructions
   -- are treated as a call site, with no parameters.
-  sem analyzeBlocks : PEGState -> Map Name BlockInfo
-  sem analyzeBlocks = | st ->
+  -- `paramCount` is the number of inputs of the graph (see
+  -- `compileGraph`), i.e., the first `VRef` the top level defines.
+  sem analyzeBlocks : Int -> PEGState -> Map Name BlockInfo
+  sem analyzeBlocks paramCount = | st ->
     if not (mapIsEmpty st.requestedBlocks) then
       error "Compiler error: analyzeBlocks on a PEGState with unforced blocks"
     else
@@ -187,7 +189,7 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
       (and (eqSeq eqBool a.changeableParams b.changeableParams)
         (eqSeq eqBool a.changeableRets b.changeableRets)) in
     recursive let work = lam info.
-      let top = pegInstrsChangeable info emptyAcc 0 st.instructions in
+      let top = pegInstrsChangeable info emptyAcc paramCount st.instructions in
       let analyzeBlock = lam calls. lam name. lam b.
         let params = (mapFindExn name info).changeableParams in
         let acc = {emptyAcc with calls = calls, changeable = setOfSeq subi
@@ -1317,7 +1319,7 @@ lang ComputeGraphCompile = GraphEventInstruction + PEvalGraphConst + SSABlockLan
     let env =
       { names = config.names
       , bitSetWidth = config.bitSetWidth
-      , blockInfo = analyzeBlocks st
+      , blockInfo = analyzeBlocks config.paramCount st
       , finalize =
         if config.deepEmbedding then lam block. lam fall. TmSSA (ssaDeepEmbedding block fall)
         else ssaFinalize (ssaFinalizeOptsUntyped ())
@@ -2458,7 +2460,7 @@ let shapes = lam.
     , [call 3]
     ] in
   let blocks = zipWith (lam n. lam b. mkAnalysisBlock n 0 b []) names bodies in
-  let info = analyzeBlocks (mkPEGState blocks []) in
+  let info = analyzeBlocks 0 (mkPEGState blocks []) in
   map (lam n. showShape (mapFindExn n info).shape) names in
 utest shapes ()
 with ["events update", "events update", "pure", "events update delete", "events update delete"] in
@@ -2498,7 +2500,7 @@ let changeability = lam.
     , IBlockCall {block = n 1, args = [1], return = ret}
     , IBlockCall {block = n 4, args = [0], return = ret}
     ] in
-  let info = analyzeBlocks (mkPEGState blocks top) in
+  let info = analyzeBlocks 0 (mkPEGState blocks top) in
   map (lam n. let i = mapFindExn n info in (i.changeableParams, i.changeableRets)) names in
 utest changeability ()
 with [([true], [true]), ([false], [false]), ([], [true]), ([], [false]), ([true], [true]), ([false], [false])] in
@@ -2591,7 +2593,7 @@ let constBlock =
   , instructions = [IConstCall {const = CAddi (), args = [int 2, int 3], ty = tyint_}]
   , toRet = [0], retValue = VRef {ty = tyint_, ref = 0}
   } in
-let constEnv = {env with blockInfo = analyzeBlocks (mkPEGState [constBlock] [])} in
+let constEnv = {env with blockInfo = analyzeBlocks 0 (mkPEGState [constBlock] [])} in
 utest
   match (compileBlock constEnv constBlock).body with TmLam _ then true else false
 with true in
